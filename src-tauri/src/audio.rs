@@ -13,8 +13,8 @@ const TARGET_SR: usize = 16_000;
 const VAD_THRESHOLD: f32 = 0.0075;
 const PRE_ROLL_SAMPLES: usize = TARGET_SR * 4 / 10;
 const MIN_SPEECH_SAMPLES: usize = TARGET_SR * 7 / 10;
-const MAX_SPEECH_SAMPLES: usize = TARGET_SR * 10;
-const SILENCE_FLUSH_MS: u128 = 750;
+const MAX_SPEECH_SAMPLES: usize = TARGET_SR * 5;
+const SILENCE_FLUSH_MS: u128 = 550;
 
 #[derive(Default)]
 pub struct AudioController {
@@ -140,7 +140,10 @@ impl VadProcessor {
         self.in_speech = false;
         if self.utterance.len() >= MIN_SPEECH_SAMPLES {
             let duration_ms = (self.utterance.len() as u64 * 1000) / TARGET_SR as u64;
-            let wav = encode_wav_16k_mono(&self.utterance);
+            let peak = self.utterance.iter().map(|&s| (s as i32).abs()).max().unwrap_or(1).max(1) as f32;
+            let gain = (24000.0 / peak).clamp(1.0, 4.5);
+            let normalized: Vec<i16> = self.utterance.iter().map(|&s| ((s as f32 * gain).clamp(-32768.0, 32767.0)) as i16).collect();
+            let wav = encode_wav_16k_mono(&normalized);
             let _ = app.emit(
                 "shadow-audio-chunk",
                 AudioChunkPayload {

@@ -44,7 +44,11 @@ export default function App() {
   const [liveTab, setLiveTab] = useState('stream'); // 'stream' | 'brief'
   const [tagFilter, setTagFilter] = useState('ALL');
   const [searchQuery, setSearchQuery] = useState('');
-  const [lang, setLang] = useState('auto'); // 'auto' | 'hi' | 'en'
+  const [lang, setLang] = useState('auto');
+  const [modelTier, setModelTier] = useState('fast'); // fast | balanced | pro
+  const MODEL_MAP = { fast: 'onnx-community/whisper-tiny', balanced: 'onnx-community/whisper-base', pro: 'onnx-community/whisper-small' };
+  const modelRef = useRef(MODEL_MAP.fast);
+  useEffect(() => { modelRef.current = MODEL_MAP[modelTier]; }, [modelTier]); // 'auto' | 'hi' | 'en'
   const langRef = useRef('auto');
   useEffect(() => { langRef.current = lang; }, [lang]);
 
@@ -138,7 +142,7 @@ export default function App() {
     setNotice('');
     try {
       const worker = ensureWhisperWorker();
-      worker.postMessage({ type: 'warmup' });
+      worker.postMessage({ type: 'warmup', modelId: modelRef.current });
       await invoke('start_system_audio');
       setListening(true);
     } catch {
@@ -245,7 +249,7 @@ export default function App() {
       const audioFloat = wavBase64ToFloat32(e.payload.wavBase64);
       if (audioFloat.length < 4000) return;
       const worker = ensureWhisperWorker();
-      worker.postMessage({ type: 'transcribe', audio: audioFloat, language: langRef.current, id: Date.now() }, [audioFloat.buffer]);
+      worker.postMessage({ type: 'transcribe', audio: audioFloat, language: langRef.current, modelId: modelRef.current, id: Date.now() }, [audioFloat.buffer]);
     }).then((u) => unsubs.push(u));
     listen('shadow-audio-error', (e) => {
       setListening(false);
@@ -273,7 +277,7 @@ export default function App() {
             className={`ap-dot-status ${stealth ? 'stealth' : 'visible'}`}
             title={stealth ? 'Hidden from Screen Share' : 'Visible on Screen Share'}
           />
-          <span className="ap-title">Shadow</span><button className="ap-lang-pill" onClick={() => setLang((l) => (l === "auto" ? "hi" : l === "hi" ? "en" : "auto"))} title="Switch Language (Auto Hinglish / Hindi / English)">{lang === "auto" ? "HI+EN" : lang === "hi" ? "HINDI" : "ENG"}</button>
+          <span className="ap-title">Shadow</span><button className="ap-lang-pill" onClick={() => setLang((l) => (l === "auto" ? "hi" : l === "hi" ? "en" : "auto"))} title="Switch Language (Auto Hinglish / Hindi / English)">{lang === "auto" ? "HI+EN" : lang === "hi" ? "HINDI" : "ENG"}</button><button className="ap-lang-pill" onClick={() => setModelTier((m) => (m === "fast" ? "balanced" : m === "balanced" ? "pro" : "fast"))} title="Switch Speed vs Accuracy (FAST / BAL / PRO)">{modelTier.toUpperCase()}</button>
           <span className={`ap-badge ${listening ? 'live' : 'temp'}`}>
             {listening ? (speaking ? 'Hearing...' : 'AI Live') : 'Local AI'}
           </span>

@@ -62,7 +62,27 @@ export function tokenize(text) {
 
 export function cleanSpeechText(raw) {
   let t = (raw || '').trim();
+  // Drop common Whisper hallucinations
+  if (/^(subtitles by|amara\.org|thank you for watching|please subscribe|music|applause|\[.*\]|\(.*\))$/i.test(t)) {
+    return '';
+  }
   t = t.replace(/\b(um+|uh+|er+|ah+|hmm+|you know,|i mean,|matlab,|basically,)\b/gi, '');
+  // Remove consecutive stutter/duplicate words ("the the" -> "the")
+  t = t.replace(/\b([a-zA-Z]+)(?:\s+\1\b)+/gi, '$1');
+  // Fix common Indian/tech ASR spelling slips
+  const fixes = [
+    [/\b(whats app|what's app)\b/gi, 'WhatsApp'],
+    [/\b(linked in)\b/gi, 'LinkedIn'],
+    [/\b(you tube)\b/gi, 'YouTube'],
+    [/\b(chat gpt)\b/gi, 'ChatGPT'],
+    [/\b(lacks|lacs)\b/gi, 'lakhs'],
+    [/\b(crores?|karor)\b/gi, 'crore'],
+    [/\b(rupees|rupee)\b/gi, '₹'],
+    [/\b(saas|sas)\b/gi, 'SaaS'],
+    [/\b(api|a\.p\.i)\b/gi, 'API'],
+    [/\b(ai|a\.i)\b/gi, 'AI'],
+  ];
+  for (const [rx, rep] of fixes) t = t.replace(rx, rep);
   t = t.replace(/\s{2,}/g, ' ').replace(/\s+([,.!?])/g, '$1').trim();
   if (t.length > 0 && /^[a-z]/.test(t)) {
     t = t.charAt(0).toUpperCase() + t.slice(1);

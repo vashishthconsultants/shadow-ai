@@ -15,7 +15,7 @@ async function loadModel(modelId) {
     type: 'status',
     stage: 'loading',
     progress: 5,
-    message: 'Loading Multilingual AI (Hindi + English + Hinglish)...',
+    message: `Loading ${modelId.split('/').pop()} (cached after first run)...`,
   });
 
   transcriberPromise = pipeline('automatic-speech-recognition', modelId, {
@@ -27,7 +27,7 @@ async function loadModel(modelId) {
           type: 'status',
           stage: 'downloading',
           progress: Math.round(info.progress),
-          message: `Caching Multilingual Whisper (${Math.round(info.progress)}%)...`,
+          message: `Caching AI model (${Math.round(info.progress)}%)...`,
         });
       }
     },
@@ -36,7 +36,7 @@ async function loadModel(modelId) {
   const model = await transcriberPromise;
   self.postMessage({
     type: 'ready',
-    message: 'Multilingual AI Ready (Hindi + English)',
+    message: 'Local AI Ready',
   });
   return model;
 }
@@ -45,7 +45,7 @@ self.addEventListener('message', async (event) => {
   const {
     type,
     audio,
-    modelId = 'onnx-community/whisper-base',
+    modelId = 'onnx-community/whisper-tiny',
     language = 'auto',
     id,
   } = event.data || {};
@@ -59,9 +59,10 @@ self.addEventListener('message', async (event) => {
     if (type === 'transcribe') {
       const transcriber = await loadModel(modelId);
       const opts = {
-        chunk_length_s: 15,
-        stride_length_s: 2,
+        chunk_length_s: 10,
+        stride_length_s: 1,
         task: 'transcribe',
+        return_timestamps: false,
       };
       if (language === 'hi') opts.language = 'hindi';
       else if (language === 'en') opts.language = 'english';
