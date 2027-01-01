@@ -13,8 +13,8 @@ const TARGET_SR: usize = 16_000;
 const VAD_THRESHOLD: f32 = 0.0075;
 const PRE_ROLL_SAMPLES: usize = TARGET_SR * 4 / 10;
 const MIN_SPEECH_SAMPLES: usize = TARGET_SR * 7 / 10;
-const MAX_SPEECH_SAMPLES: usize = TARGET_SR * 5;
-const SILENCE_FLUSH_MS: u128 = 550;
+const MAX_SPEECH_SAMPLES: usize = TARGET_SR * 14;
+const SILENCE_FLUSH_MS: u128 = 850;
 
 #[derive(Default)]
 pub struct AudioController {
