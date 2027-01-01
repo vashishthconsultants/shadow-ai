@@ -1,5 +1,4 @@
-// Shadow v2.1 Living Document Engine
-// Context-Aware ASR + Real-Time Document Merging (Meeting / Study / Video)
+// Shadow v2.2 — Fast Live Captions + High-Signal Deep Insight Synthesizer
 import { buildExecutiveBrief } from './shadowMind';
 
 function base64ToWavBlob(b64) {
@@ -36,7 +35,7 @@ export async function transcribeTurboWithContext({
 
   const promptParts = [];
   if (customVocab.trim()) promptParts.push(`Vocabulary: ${customVocab.trim()}.`);
-  if (recentContext.trim()) promptParts.push(`Context: ${recentContext.trim().slice(-220)}`);
+  if (recentContext.trim()) promptParts.push(`Previous words: ${recentContext.trim().slice(-240)}`);
   else promptParts.push('Natural Indian Hindi, English, and Hinglish speech.');
   form.append('prompt', promptParts.join(' '));
 
@@ -53,22 +52,22 @@ export async function transcribeTurboWithContext({
 
   const json = await res.json();
   const text = (json?.text || '').trim();
-  if (!text || HALLUCINATIONS.has(text.toLowerCase()) || text.length < 4) return '';
+  if (!text || HALLUCINATIONS.has(text.toLowerCase()) || text.length < 3) return '';
   return text;
 }
 
 const MODE_PROMPTS = {
   meeting:
-    'Organize this into a clean executive meeting document. Group discussion into clear topic sections (heading + 2-4 crisp, readable points each). Extract concrete decisions, action items (with owner/deadline if mentioned), and key numbers/dates.',
+    'Create sharp executive meeting notes. Capture concrete arguments, trade-offs, exact numbers/dates, finalized decisions, and specific action items (who does what by when). Never write vague meta-commentary like "They discussed pricing". Write what was actually said.',
   study:
-    'Organize this into clean, structured study notes. Group into clear concept headings with easy-to-read explanations, formulas, or examples. Put key revision takeaways in decisions, and practice/follow-up tasks in actions.',
+    'Create high-retention study notes. Explain the exact concept, mechanism (why/how it works), real examples, and formulas clearly so a student can revise without re-watching. Put must-remember rules in decisions and practice tasks in actions.',
   video:
-    'Organize this podcast/video into a structured insight brief. Group into core idea headings with clear, readable explanations and frameworks. Put top practical takeaways in actions and notable quotes/facts in keyFacts.',
+    'Create high-IQ podcast/video insight notes. Extract the speaker\'s actual mental models, counter-intuitive insights, step-by-step frameworks, and specific real-world examples or stories they shared. NEVER write generic fluff like "The speaker talks about success". Capture the exact substance and value.',
 };
 
 export async function synthesizeLivingDocTurbo({
   apiKey,
-  mode = 'meeting',
+  mode = 'video',
   currentDoc,
   newTranscriptLines,
   customVocab = '',
@@ -78,18 +77,22 @@ export async function synthesizeLivingDocTurbo({
 
   const langRule =
     outputStyle === 'pro_en'
-      ? 'Write the document in crisp, publication-grade English with zero spelling or grammar errors. Accurately preserve Indian terms, INR (\u20B9), lakh/crore figures, and proper nouns.'
-      : 'Fix all spelling, grammar, and punctuation errors while keeping the natural language (Hindi/Hinglish/English) clean and readable.';
+      ? 'Write in crystal-clear, sharp English with zero spelling or grammar errors. Preserve exact Indian terms, INR (\u20B9), lakh/crore figures, and proper nouns.'
+      : 'Write in clean, natural Hinglish/Hindi/English matching the speaker, fixing all spelling and grammar mistakes.';
 
   const systemPrompt =
-    `You are Shadow, an elite real-time document synthesizer. ${MODE_PROMPTS[mode] || MODE_PROMPTS.meeting} ${langRule} ` +
-    (customVocab.trim() ? `Use exact spellings for: ${customVocab.trim()}. ` : '') +
-    `Merge the NEW TRANSCRIPT seamlessly into the EXISTING DOCUMENT: update existing topic sections if the speaker continues the same topic, or create a new section when the topic shifts. Never repeat points. Remove filler and noise. ` +
-    `Return STRICT JSON only: {"title":"Short Smart Title","sections":[{"heading":"Topic Heading","points":["Clear, complete readable point"]}],"decisions":["Finalized decision or core takeaway"],"actions":["Actionable next step"],"keyFacts":["Important metric, price, date, or term"]}`;
+    `You are Shadow, an elite knowledge synthesizer. ${MODE_PROMPTS[mode] || MODE_PROMPTS.video} ${langRule} ` +
+    (customVocab.trim() ? `Exact spellings to use: ${customVocab.trim()}. ` : '') +
+    `STRICT RULES:
+1. Merge NEW TRANSCRIPT into EXISTING DOCUMENT without deleting valuable earlier points.
+2. Each bullet point must contain a COMPLETE, standalone insight, rule, or concrete example (1-2 sharp sentences max) — never shallow 3-word fragments.
+3. Group related points under clear, specific topic headings.
+4. Ignore filler, greetings, and repetition.
+Return STRICT JSON only: {"title":"Specific Descriptive Title","sections":[{"heading":"Specific Topic Heading","points":["Sharp, high-value insight or concrete example"]}],"decisions":["Key rule, mental model, or finalized decision"],"actions":["Concrete actionable step"],"keyFacts":["Exact number, price, book/tool name, or date"]}`;
 
   const userPayload = JSON.stringify({
     existingDocument: currentDoc || { title: '', sections: [], decisions: [], actions: [], keyFacts: [] },
-    newTranscript: newTranscriptLines.join('\n'),
+    newTranscript: newTranscriptLines.join(' '),
   });
 
   const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
@@ -100,8 +103,8 @@ export async function synthesizeLivingDocTurbo({
     },
     body: JSON.stringify({
       model: 'llama-3.3-70b-versatile',
-      temperature: 0.15,
-      max_tokens: 1400,
+      temperature: 0.2,
+      max_tokens: 1800,
       response_format: { type: 'json_object' },
       messages: [
         { role: 'system', content: systemPrompt },
@@ -125,22 +128,17 @@ export async function synthesizeLivingDocTurbo({
   };
 }
 
-export function synthesizeLivingDocOffline(transcriptItems, mode = 'meeting') {
+export function synthesizeLivingDocOffline(transcriptItems, mode = 'video') {
   if (!transcriptItems || !transcriptItems.length) {
     return { title: '', sections: [], decisions: [], actions: [], keyFacts: [] };
   }
   const brief = buildExecutiveBrief(transcriptItems);
   const headingLabel =
-    mode === 'study' ? 'Key Concepts & Notes' : mode === 'video' ? 'Core Ideas & Insights' : 'Discussion Highlights';
+    mode === 'study' ? 'Captured Notes (Offline Basic)' : mode === 'video' ? 'Captured Points (Offline Basic)' : 'Meeting Notes (Offline Basic)';
 
   return {
     title: brief.autoTitle || 'Live Session Notes',
-    sections: [
-      {
-        heading: headingLabel,
-        points: transcriptItems.map((b) => b.text),
-      },
-    ],
+    sections: [{ heading: headingLabel, points: transcriptItems.map((b) => b.text) }],
     decisions: brief.decisions.map((b) => b.text),
     actions: brief.actions.map((b) => b.text),
     keyFacts: brief.metrics,
@@ -156,18 +154,16 @@ export function formatLivingDocMarkdown(doc) {
     lines.push('');
   });
   if (doc.decisions?.length) {
-    lines.push('## Decisions & Key Takeaways');
+    lines.push('## Key Insights & Decisions');
     doc.decisions.forEach((d) => lines.push(`- ${d}`));
     lines.push('');
   }
   if (doc.actions?.length) {
-    lines.push('## Action Items');
+    lines.push('## Actionable Takeaways');
     doc.actions.forEach((a) => lines.push(`- [ ] ${a}`));
     lines.push('');
   }
-  if (doc.keyFacts?.length) {
-    lines.push(`**Key Numbers & Terms:** ${doc.keyFacts.join(' | ')}`);
-  }
+  if (doc.keyFacts?.length) lines.push(`**Key Facts:** ${doc.keyFacts.join(' | ')}`);
   return lines.join('\n').trim();
 }
 
@@ -179,13 +175,8 @@ export function formatLivingDocWhatsApp(doc) {
     (s.points || []).forEach((p) => lines.push(`- ${p}`));
     lines.push('');
   });
-  if (doc.decisions?.length) {
-    lines.push('*Decisions:*');
-    doc.decisions.forEach((d) => lines.push(`- ${d}`));
-    lines.push('');
-  }
   if (doc.actions?.length) {
-    lines.push('*Next Steps:*');
+    lines.push('*Takeaways / Next Steps:*');
     doc.actions.forEach((a) => lines.push(`- [ ] ${a}`));
   }
   return lines.join('\n').trim();
@@ -193,14 +184,7 @@ export function formatLivingDocWhatsApp(doc) {
 
 export function formatLivingDocEmail(doc) {
   if (!doc) return '';
-  const lines = [
-    `Subject: ${doc.title || 'Session Summary & Next Steps'}`,
-    '',
-    'Hi Team,',
-    '',
-    'Here is a structured summary from our session:',
-    '',
-  ];
+  const lines = [`Subject: ${doc.title || 'Session Summary'}`, '', 'Hi Team,', '', 'Here is a structured summary:', ''];
   (doc.sections || []).forEach((s) => {
     lines.push(`${s.heading}:`);
     (s.points || []).forEach((p) => lines.push(`- ${p}`));
