@@ -1,3 +1,29 @@
+export function stripRepetitionLoops(raw) {
+  let t = stripRepetitionLoops(raw);
+  if (!t) return '';
+  // Collapse repeated phrases inside a single utterance (e.g. "A. A. A." -> "A.")
+  t = t.replace(/(\b.{8,80}?[.!?]?)(\s+\1){1,}/gi, '$1');
+  // Drop if >60% words are duplicates of a single short phrase
+  const words = t.toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length >= 6) {
+    const uniq = new Set(words);
+    if (uniq.size / words.length < 0.35) return '';
+  }
+  return t.trim();
+}
+
+export function isNearDuplicate(a, b) {
+  if (!a || !b) return false;
+  const s1 = a.toLowerCase().replace(/[^a-z0-9\u0900-\u097f\s]/g, '').trim();
+  const s2 = b.toLowerCase().replace(/[^a-z0-9\u0900-\u097f\s]/g, '').trim();
+  if (!s1 || !s2) return false;
+  if (s1 === s2 || s1.includes(s2) || s2.includes(s1)) return true;
+  const w1 = new Set(s1.split(/\s+/));
+  const w2 = new Set(s2.split(/\s+/));
+  let overlap = 0;
+  for (const w of w1) if (w2.has(w)) overlap++;
+  return overlap / Math.max(w1.size, w2.size) >= 0.72;
+}
 // ShadowMind v2 - India-First On-Device AI (Hindi + Hinglish + English)
 const STOP_WORDS = new Set([
   'the', 'is', 'at', 'which', 'on', 'a', 'an', 'and', 'or', 'for', 'to', 'of',
@@ -61,7 +87,7 @@ export function tokenize(text) {
 }
 
 export function cleanSpeechText(raw) {
-  let t = (raw || '').trim();
+  let t = stripRepetitionLoops(raw);
   // Drop common Whisper hallucinations
   if (/^(subtitles by|amara\.org|thank you for watching|please subscribe|music|applause|\[.*\]|\(.*\))$/i.test(t)) {
     return '';
@@ -115,7 +141,7 @@ export function analyzeUtterance(rawText, existingBullets = []) {
   if (!text) return null;
 
   const last = existingBullets[existingBullets.length - 1];
-  if (last && last.text.toLowerCase() === text.toLowerCase()) return null;
+  if (existingBullets.slice(-3).some((b) => isNearDuplicate(b.text, text))) return null;
 
   let primaryTag = 'POINT';
   let tagWeight = 1.0;

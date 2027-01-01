@@ -26,7 +26,7 @@ function resolveProvider(cfg) {
       asrUrl: `${MANAGED_PROXY_URL}/audio/transcriptions`,
       chatUrl: `${MANAGED_PROXY_URL}/chat/completions`,
       asrModel: 'whisper-large-v3-turbo',
-      chatModel: 'llama-3.3-70b-versatile',
+      chatModel: 'llama-3.1-8b-instant',
       headers: { 'X-Shadow-License': cfg.licenseKey.trim() },
     };
   }
@@ -45,7 +45,7 @@ function resolveProvider(cfg) {
       ? 'https://api.openai.com/v1/chat/completions'
       : 'https://api.groq.com/openai/v1/chat/completions',
     asrModel: isOpenAI ? 'whisper-1' : 'whisper-large-v3-turbo',
-    chatModel: isOpenAI ? 'gpt-4o-mini' : 'llama-3.3-70b-versatile',
+    chatModel: isOpenAI ? 'gpt-4o-mini' : 'llama-3.1-8b-instant',
     headers: { Authorization: `Bearer ${key}` },
   };
 }
@@ -108,7 +108,7 @@ export async function synthesizeLivingDocCloud({ cfg, currentDoc, newLines }) {
     body: JSON.stringify({
       model: p.chatModel,
       temperature: 0.2,
-      max_tokens: 1800,
+      max_tokens: 900,
       response_format: { type: 'json_object' },
       messages: [
         { role: 'system', content: systemPrompt },
@@ -203,4 +203,25 @@ export function formatDocEmail(doc) {
   }
   lines.push('Best regards,');
   return lines.join('\n');
+}
+// Unlimited Zero-API-Key Local LLM Synthesis via Ollama (http://localhost:11434)
+export async function synthesizeWithLocalOllama({ model = 'qwen2.5:3b', mode = 'video', currentDoc, newLines }) {
+  if (!newLines.length) return currentDoc;
+  const prompt = `Organize this transcript into clean ${mode} notes in clear English. Fix Hindi/Hinglish ASR errors using context. Return STRICT JSON only: {"title":"Short Title","sections":[{"heading":"Topic","points":["Clear point"]}],"decisions":["Key takeaway"],"actions":["Next step"],"keyFacts":[]}.\nExisting: ${JSON.stringify(currentDoc || {})}\nNew speech: ${newLines.join(' ')}`;
+
+  const res = await fetch('http://localhost:11434/api/generate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model, prompt, stream: false, format: 'json' }),
+  });
+  if (!res.ok) return currentDoc;
+  const data = await res.json();
+  const parsed = JSON.parse(data?.response || '{}');
+  return {
+    title: parsed.title || currentDoc?.title || 'Local AI Notes',
+    sections: Array.isArray(parsed.sections) ? parsed.sections : currentDoc?.sections || [],
+    decisions: Array.isArray(parsed.decisions) ? parsed.decisions : currentDoc?.decisions || [],
+    actions: Array.isArray(parsed.actions) ? parsed.actions : currentDoc?.actions || [],
+    keyFacts: Array.isArray(parsed.keyFacts) ? parsed.keyFacts : currentDoc?.keyFacts || [],
+  };
 }

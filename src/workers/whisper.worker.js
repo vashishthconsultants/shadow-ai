@@ -7,15 +7,13 @@ let transcriberPromise = null;
 let loadedModel = null;
 
 async function loadModel(modelId) {
-  if (transcriberPromise && loadedModel === modelId) {
-    return transcriberPromise;
-  }
+  if (transcriberPromise && loadedModel === modelId) return transcriberPromise;
   loadedModel = modelId;
   self.postMessage({
     type: 'status',
     stage: 'loading',
     progress: 5,
-    message: `Loading ${modelId.split('/').pop()} (cached after first run)...`,
+    message: `Loading ${modelId.split('/').pop()}...`,
   });
 
   transcriberPromise = pipeline('automatic-speech-recognition', modelId, {
@@ -27,42 +25,33 @@ async function loadModel(modelId) {
           type: 'status',
           stage: 'downloading',
           progress: Math.round(info.progress),
-          message: `Caching AI model (${Math.round(info.progress)}%)...`,
+          message: `Caching local AI (${Math.round(info.progress)}%)...`,
         });
       }
     },
   });
 
   const model = await transcriberPromise;
-  self.postMessage({
-    type: 'ready',
-    message: 'Local AI Ready',
-  });
+  self.postMessage({ type: 'ready', message: 'Local AI Ready' });
   return model;
 }
 
 self.addEventListener('message', async (event) => {
-  const {
-    type,
-    audio,
-    modelId = 'onnx-community/whisper-tiny',
-    language = 'auto',
-    id,
-  } = event.data || {};
-
+  const { type, audio, modelId = 'onnx-community/whisper-base', language = 'auto', id } = event.data || {};
   try {
     if (type === 'warmup') {
       await loadModel(modelId);
       return;
     }
-
     if (type === 'transcribe') {
       const transcriber = await loadModel(modelId);
       const opts = {
-        chunk_length_s: 10,
-        stride_length_s: 1,
+        chunk_length_s: 15,
+        stride_length_s: 2,
         task: 'transcribe',
         return_timestamps: false,
+        repetition_penalty: 1.25,
+        no_repeat_ngram_size: 3,
       };
       if (language === 'hi') opts.language = 'hindi';
       else if (language === 'en') opts.language = 'english';
@@ -72,10 +61,6 @@ self.addEventListener('message', async (event) => {
       self.postMessage({ type: 'result', id, text });
     }
   } catch (err) {
-    self.postMessage({
-      type: 'error',
-      id,
-      message: err?.message || 'Local Whisper worker error',
-    });
+    self.postMessage({ type: 'error', id, message: err?.message || 'Local Whisper worker error' });
   }
 });

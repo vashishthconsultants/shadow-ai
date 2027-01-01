@@ -8,7 +8,7 @@ import {
   Search, Sliders, Zap, Mail, MessageSquare, FileText, BookOpen, Video, Users, Sparkles, CreditCard, Key
 } from 'lucide-react';
 import { wavBase64ToFloat32 } from './engine/audioDecoder';
-import { analyzeUtterance, querySessionMemory } from './engine/shadowMind';
+import { analyzeUtterance, querySessionMemory, isNearDuplicate, stripRepetitionLoops } from './engine/shadowMind';
 import {
   BILLING_CHECKOUT_URL,
   transcribeCloud,
@@ -145,7 +145,7 @@ export default function App() {
   useEffect(() => {
     const timer = setInterval(() => {
       if (pendingLinesRef.current.length > 0) runCloudSynthesis();
-    }, 10000);
+    }, 45000);
     return () => clearInterval(timer);
   }, []);
 
@@ -262,17 +262,17 @@ export default function App() {
         try {
           const recentCtx = transcriptRef.current.slice(-3).map((t) => t.text).join(' ');
           const rawText = await transcribeCloud({ wavBase64: e.payload.wavBase64, cfg, recentContext: recentCtx });
-          if (!rawText) return;
+          const cleanRaw = stripRepetitionLoops(rawText); if (!cleanRaw) return; if (transcriptRef.current.slice(-3).some((t) => isNearDuplicate(t.text, cleanRaw))) return;
 
-          setLiveCaption(rawText);
+          setLiveCaption(cleanRaw);
           setTranscript((prev) => [
             ...prev,
-            { id: Date.now() + Math.random(), time: nowTime(), text: rawText, tag: 'POINT' },
+            { id: Date.now() + Math.random(), time: nowTime(), text: cleanRaw, tag: 'POINT' },
           ]);
-          pendingLinesRef.current.push(rawText);
+          pendingLinesRef.current.push(cleanRaw);
 
           const words = pendingLinesRef.current.join(' ').split(/\s+/).length;
-          if ((!docRef.current && words >= 12) || words >= 38) {
+          if ((!docRef.current && words >= 12) || words >= 95) {
             runCloudSynthesis();
           }
         } catch (err) {
