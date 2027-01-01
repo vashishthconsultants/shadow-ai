@@ -5,18 +5,19 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   Minus, X, ArrowLeft, Square, Radio, Eye, EyeOff,
   Save, Trash2, Copy, Check, Download, FolderLock, Cpu, Clock,
-  Search, Sliders, Zap, Mail, MessageSquare, FileText, BookOpen, Video, Users, Sparkles
+  Search, Sliders, Zap, Mail, MessageSquare, FileText, BookOpen, Video, Users, Sparkles, CreditCard, Key
 } from 'lucide-react';
 import { wavBase64ToFloat32 } from './engine/audioDecoder';
 import { analyzeUtterance, querySessionMemory } from './engine/shadowMind';
 import {
-  transcribeTurboWithContext,
-  synthesizeLivingDocTurbo,
-  synthesizeLivingDocOffline,
-  formatLivingDocMarkdown,
-  formatLivingDocWhatsApp,
-  formatLivingDocEmail,
-} from './engine/docSynthesizer';
+  BILLING_CHECKOUT_URL,
+  transcribeCloud,
+  synthesizeLivingDocCloud,
+  synthesizeOfflineDoc,
+  formatDocMarkdown,
+  formatDocWhatsApp,
+  formatDocEmail,
+} from './engine/aiRouter';
 import './App.css';
 
 const IGNORE_PHRASES = new Set([
@@ -36,18 +37,21 @@ const MODES = [
   { id: 'video', label: 'Video', icon: Video },
 ];
 
-function nowTimeLabel() {
+function nowTime() {
   return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
 export default function App() {
-  const [view, setView] = useState('live');
-  const [liveTab, setLiveTab] = useState('doc');
+  const [view, setView] = useState('live'); // 'live' | 'saved' | 'settings'
+  const [liveTab, setLiveTab] = useState('doc'); // 'doc' | 'captions'
   const [mode, setMode] = useState(() => localStorage.getItem('shadow_mode') || 'video');
   const [searchQuery, setSearchQuery] = useState('');
 
-  const [engineMode, setEngineMode] = useState(() => localStorage.getItem('shadow_engine_mode') || 'turbo');
-  const [turboKey, setTurboKey] = useState(() => localStorage.getItem('shadow_turbo_key') || '');
+  // Commercial Plan & Engine Config
+  const [planMode, setPlanMode] = useState(() => localStorage.getItem('shadow_plan_mode') || 'byok'); // 'pro' | 'byok' | 'offline'
+  const [licenseKey, setLicenseKey] = useState(() => localStorage.getItem('shadow_license_key') || '');
+  const [byokProvider, setByokProvider] = useState(() => localStorage.getItem('shadow_byok_provider') || 'groq');
+  const [byokKey, setByokKey] = useState(() => localStorage.getItem('shadow_turbo_key') || '');
   const [customVocab, setCustomVocab] = useState(() =>
     localStorage.getItem('shadow_vocab') || 'Shadow, Vashishth, Razorpay, WhatsApp, SaaS, Lakh, Crore'
   );
@@ -79,47 +83,48 @@ export default function App() {
   const docRef = useRef(null);
   const transcriptRef = useRef([]);
   const synthBusyRef = useRef(false);
-  const cfgRef = useRef({ engineMode, turboKey, customVocab, outputStyle, lang, modelTier, mode });
+  const cfgRef = useRef({ planMode, licenseKey, byokProvider, byokKey, customVocab, outputStyle, lang, modelTier, mode });
 
   useEffect(() => {
-    cfgRef.current = { engineMode, turboKey, customVocab, outputStyle, lang, modelTier, mode };
+    cfgRef.current = { planMode, licenseKey, byokProvider, byokKey, customVocab, outputStyle, lang, modelTier, mode };
     localStorage.setItem('shadow_mode', mode);
-    localStorage.setItem('shadow_engine_mode', engineMode);
-    localStorage.setItem('shadow_turbo_key', turboKey);
+    localStorage.setItem('shadow_plan_mode', planMode);
+    localStorage.setItem('shadow_license_key', licenseKey);
+    localStorage.setItem('shadow_byok_provider', byokProvider);
+    localStorage.setItem('shadow_turbo_key', byokKey);
     localStorage.setItem('shadow_vocab', customVocab);
     localStorage.setItem('shadow_output_style', outputStyle);
     localStorage.setItem('shadow_lang', lang);
     localStorage.setItem('shadow_model_tier', modelTier);
-  }, [engineMode, turboKey, customVocab, outputStyle, lang, modelTier, mode]);
+  }, [planMode, licenseKey, byokProvider, byokKey, customVocab, outputStyle, lang, modelTier, mode]);
 
   useEffect(() => { docRef.current = livingDoc; }, [livingDoc]);
   useEffect(() => { transcriptRef.current = transcript; }, [transcript]);
 
   useEffect(() => {
-    if (engineMode === 'offline' && transcript.length > 0) {
-      setLivingDoc(synthesizeLivingDocOffline(transcript, mode));
+    if (planMode === 'offline' && transcript.length > 0) {
+      setLivingDoc(synthesizeOfflineDoc(transcript, mode));
     }
-  }, [transcript, engineMode, mode]);
+  }, [transcript, planMode, mode]);
 
   const visibleTranscript = useMemo(() => {
     if (!searchQuery.trim()) return transcript;
     return querySessionMemory(searchQuery, transcript);
   }, [transcript, searchQuery]);
 
-  const flashNotice = (msg, ms = 2200) => {
+  const flashNotice = (msg, ms = 2400) => {
     setNotice(msg);
     setTimeout(() => setNotice(''), ms);
   };
 
-  const persistVault = (nextList) => {
-    setSavedSessions(nextList);
-    try { localStorage.setItem('shadow_permanent_vault', JSON.stringify(nextList)); } catch {}
+  const persistVault = (next) => {
+    setSavedSessions(next);
+    try { localStorage.setItem('shadow_permanent_vault', JSON.stringify(next)); } catch {}
   };
 
-  const runTurboSynthesis = async () => {
+  const runCloudSynthesis = async () => {
     const cfg = cfgRef.current;
-    if (cfg.engineMode !== 'turbo' || !cfg.turboKey.trim()) return;
-    if (synthBusyRef.current || pendingLinesRef.current.length === 0) return;
+    if (cfg.planMode === 'offline' || synthBusyRef.current || pendingLinesRef.current.length === 0) return;
 
     synthBusyRef.current = true;
     setSynthesizing(true);
@@ -127,14 +132,7 @@ export default function App() {
     pendingLinesRef.current = [];
 
     try {
-      const updated = await synthesizeLivingDocTurbo({
-        apiKey: cfg.turboKey,
-        mode: cfg.mode,
-        currentDoc: docRef.current,
-        newTranscriptLines: batch,
-        customVocab: cfg.customVocab,
-        outputStyle: cfg.outputStyle,
-      });
+      const updated = await synthesizeLivingDocCloud({ cfg, currentDoc: docRef.current, newLines: batch });
       if (updated) setLivingDoc(updated);
     } catch {
       pendingLinesRef.current = [...batch, ...pendingLinesRef.current];
@@ -146,7 +144,7 @@ export default function App() {
 
   useEffect(() => {
     const timer = setInterval(() => {
-      if (pendingLinesRef.current.length > 0) runTurboSynthesis();
+      if (pendingLinesRef.current.length > 0) runCloudSynthesis();
     }, 10000);
     return () => clearInterval(timer);
   }, []);
@@ -165,7 +163,7 @@ export default function App() {
         setTranscript((prev) => {
           const analyzed = analyzeUtterance(raw, prev);
           if (!analyzed) return prev;
-          return [...prev, { id: Date.now() + Math.random(), time: nowTimeLabel(), ...analyzed }];
+          return [...prev, { id: Date.now() + Math.random(), time: nowTime(), ...analyzed }];
         });
       } else if (d.type === 'error') setNotice(d.message || 'Local voice engine error.');
     };
@@ -175,13 +173,18 @@ export default function App() {
 
   const startListening = async () => {
     setNotice('');
-    if (engineMode === 'turbo' && !turboKey.trim()) {
+    if (planMode === 'byok' && !byokKey.trim()) {
       setView('settings');
-      flashNotice('Add your free Groq API key for High-IQ Notes & Fast Captions, or switch to Offline.', 3500);
+      flashNotice('Add your API key (BYOK), activate Shadow Pro, or switch to Offline.', 3500);
+      return;
+    }
+    if (planMode === 'pro' && !licenseKey.trim()) {
+      setView('settings');
+      flashNotice('Enter your Shadow Pro License Key or click Upgrade.', 3500);
       return;
     }
     try {
-      if (engineMode === 'offline') {
+      if (planMode === 'offline') {
         const worker = ensureWhisperWorker();
         worker.postMessage({ type: 'warmup', modelId: MODEL_MAP[modelTier] });
       }
@@ -196,7 +199,7 @@ export default function App() {
     await invoke('stop_system_audio').catch(() => {});
     setListening(false);
     setSpeaking(false);
-    if (pendingLinesRef.current.length > 0) runTurboSynthesis();
+    if (pendingLinesRef.current.length > 0) runCloudSynthesis();
   };
 
   const toggleStealth = async () => {
@@ -215,7 +218,7 @@ export default function App() {
 
   const downloadDoc = (doc) => {
     if (!doc) return;
-    const blob = new Blob([formatLivingDocMarkdown(doc)], { type: 'text/markdown;charset=utf-8' });
+    const blob = new Blob([formatDocMarkdown(doc)], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -224,14 +227,8 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
-  const openSavePermission = () => {
-    if (!livingDoc && !transcript.length) return;
-    setSaveTitle(livingDoc?.title || `Session ${nowTimeLabel()}`);
-    setShowSaveBar(true);
-  };
-
   const confirmPermanentSave = () => {
-    const docToSave = livingDoc || synthesizeLivingDocOffline(transcript, mode);
+    const docToSave = livingDoc || synthesizeOfflineDoc(transcript, mode);
     const entry = {
       id: `sv_${Date.now()}`,
       title: saveTitle.trim() || docToSave.title || 'Saved Document',
@@ -261,33 +258,25 @@ export default function App() {
 
     listen('shadow-audio-chunk', async (e) => {
       const cfg = cfgRef.current;
-      if (cfg.engineMode === 'turbo' && cfg.turboKey.trim()) {
+      if (cfg.planMode !== 'offline') {
         try {
           const recentCtx = transcriptRef.current.slice(-3).map((t) => t.text).join(' ');
-          const rawText = await transcribeTurboWithContext({
-            wavBase64: e.payload.wavBase64,
-            apiKey: cfg.turboKey,
-            language: cfg.lang,
-            customVocab: cfg.customVocab,
-            recentContext: recentCtx,
-          });
+          const rawText = await transcribeCloud({ wavBase64: e.payload.wavBase64, cfg, recentContext: recentCtx });
           if (!rawText) return;
 
-          // Instant YouTube-style live caption update
           setLiveCaption(rawText);
           setTranscript((prev) => [
             ...prev,
-            { id: Date.now() + Math.random(), time: nowTimeLabel(), text: rawText, tag: 'POINT' },
+            { id: Date.now() + Math.random(), time: nowTime(), text: rawText, tag: 'POINT' },
           ]);
           pendingLinesRef.current.push(rawText);
 
-          // Synthesize once we have a real thought (~35 words) or immediately for first doc
-          const bufferedWords = pendingLinesRef.current.join(' ').split(/\s+/).length;
-          if ((!docRef.current && bufferedWords >= 12) || bufferedWords >= 38) {
-            runTurboSynthesis();
+          const words = pendingLinesRef.current.join(' ').split(/\s+/).length;
+          if ((!docRef.current && words >= 12) || words >= 38) {
+            runCloudSynthesis();
           }
         } catch (err) {
-          setNotice(err?.message || 'Turbo AI error. Check key in Settings.');
+          setNotice(err?.message || 'AI Engine error. Check Settings.');
         }
         return;
       }
@@ -315,26 +304,19 @@ export default function App() {
 
   const activeSaved = savedSessions.find((s) => s.id === openSavedId) || null;
   const hasContent = Boolean(livingDoc || transcript.length > 0);
+  const planBadge = planMode === 'pro' ? 'Shadow Pro' : planMode === 'byok' ? 'BYOK Cloud' : 'Offline';
 
   return (
     <div className="ap-window">
       <header className="ap-header" data-tauri-drag-region>
         <div className="ap-brand" data-tauri-drag-region>
-          <span
-            className={`ap-dot-status ${stealth ? 'stealth' : 'visible'}`}
-            title={stealth ? 'Invisible on Screen Share' : 'Visible on Screen Share'}
-          />
+          <span className={`ap-dot-status ${stealth ? 'stealth' : 'visible'}`} title={stealth ? 'Stealth Active' : 'Visible'} />
           <span className="ap-title">Shadow</span>
-
           <div className="mode-switcher">
             {MODES.map((m) => {
               const Icon = m.icon;
               return (
-                <button
-                  key={m.id}
-                  className={`mode-pill ${mode === m.id ? 'active' : ''}`}
-                  onClick={() => setMode(m.id)}
-                >
+                <button key={m.id} className={`mode-pill ${mode === m.id ? 'active' : ''}`} onClick={() => setMode(m.id)}>
                   <Icon size={10} /> {m.label}
                 </button>
               );
@@ -343,89 +325,114 @@ export default function App() {
         </div>
 
         <div className="ap-nav-actions">
-          <button className="ap-icon-btn" onClick={toggleStealth} title="Toggle Screen-Share Invisibility">
+          <button className="ap-icon-btn" onClick={toggleStealth} title="Toggle Screen-Share Stealth">
             {stealth ? <EyeOff size={14} /> : <Eye size={14} />}
           </button>
           <button
             className={`ap-icon-btn ${view === 'settings' ? 'active-nav' : ''}`}
             onClick={() => setView((v) => (v === 'settings' ? 'live' : 'settings'))}
-            title="AI Engine & Vocabulary Settings"
+            title="Billing, API Key & Vocabulary"
           >
             <Sliders size={14} />
           </button>
           {view !== 'saved' ? (
-            <button
-              className="ap-icon-btn"
-              onClick={() => { setOpenSavedId(null); setView('saved'); }}
-              title={`Saved Vault (${savedSessions.length})`}
-            >
+            <button className="ap-icon-btn" onClick={() => { setOpenSavedId(null); setView('saved'); }} title={`Vault (${savedSessions.length})`}>
               <FolderLock size={14} />
             </button>
           ) : (
-            <button className="ap-icon-btn" onClick={() => { setOpenSavedId(null); setView('live'); }} title="Back to Live">
+            <button className="ap-icon-btn" onClick={() => { setOpenSavedId(null); setView('live'); }} title="Back">
               <ArrowLeft size={14} />
             </button>
           )}
-          <button className="ap-icon-btn" onClick={() => getCurrentWindow().minimize().catch(() => {})} title="Minimize">
-            <Minus size={14} />
-          </button>
-          <button className="ap-icon-btn close-btn" onClick={() => getCurrentWindow().close().catch(() => {})} title="Close">
-            <X size={14} />
-          </button>
+          <button className="ap-icon-btn" onClick={() => getCurrentWindow().minimize().catch(() => {})}><Minus size={14} /></button>
+          <button className="ap-icon-btn close-btn" onClick={() => getCurrentWindow().close().catch(() => {})}><X size={14} /></button>
         </div>
       </header>
 
-      {/* SETTINGS */}
+      {/* SETTINGS: BILLING + BYOK + VOCABULARY */}
       {view === 'settings' && (
         <main className="ap-list-view">
           <div className="ap-section-head">
-            <span>Intelligence &amp; Vocabulary</span>
+            <span>Billing, API &amp; Intelligence</span>
             <button className="ap-text-btn" onClick={() => setView('live')}>Done</button>
           </div>
 
           <section className="ai-card">
-            <h4><Zap size={11} /> Intelligence Engine</h4>
+            <h4><Zap size={11} /> Choose Access Mode</h4>
             <div className="ai-seg">
-              <button className={engineMode === 'turbo' ? 'active' : ''} onClick={() => setEngineMode('turbo')}>
-                Turbo AI (Fast Captions + Deep Notes)
+              <button className={planMode === 'pro' ? 'active' : ''} onClick={() => setPlanMode('pro')}>
+                <CreditCard size={10} /> Shadow Pro
               </button>
-              <button className={engineMode === 'offline' ? 'active' : ''} onClick={() => setEngineMode('offline')}>
-                Offline Local (Basic)
+              <button className={planMode === 'byok' ? 'active' : ''} onClick={() => setPlanMode('byok')}>
+                <Key size={10} /> Own API Key
+              </button>
+              <button className={planMode === 'offline' ? 'active' : ''} onClick={() => setPlanMode('offline')}>
+                Offline
               </button>
             </div>
 
-            {engineMode === 'turbo' ? (
-              <>
-                <label className="set-label">Groq API Key (free at console.groq.com)</label>
+            {planMode === 'pro' && (
+              <div className="billing-box">
+                <p className="set-hint">
+                  Zero API setup. Sub-second Hindi/English/Hinglish accuracy &amp; deep Living Documents powered by Shadow Cloud.
+                </p>
+                <div className="billing-row">
+                  <span className="price-tag">{'\u20B9'}299 / month</span>
+                  <a className="upgrade-btn" href={BILLING_CHECKOUT_URL} target="_blank" rel="noreferrer">
+                    Upgrade / Buy Key &rarr;
+                  </a>
+                </div>
+                <label className="set-label">Shadow Pro License Key</label>
                 <input
                   type="password"
                   className="set-input"
-                  value={turboKey}
-                  onChange={(e) => setTurboKey(e.target.value)}
-                  placeholder="gsk_..."
+                  value={licenseKey}
+                  onChange={(e) => setLicenseKey(e.target.value)}
+                  placeholder="SHDW-PRO-XXXX-XXXX"
                 />
-                <label className="set-label">Document Writing Style</label>
-                <div className="ai-seg">
-                  <button className={outputStyle === 'pro_en' ? 'active' : ''} onClick={() => setOutputStyle('pro_en')}>
-                    Clean Executive English
-                  </button>
-                  <button className={outputStyle === 'original' ? 'active' : ''} onClick={() => setOutputStyle('original')}>
-                    Keep Original Language
-                  </button>
-                </div>
-              </>
-            ) : (
+              </div>
+            )}
+
+            {planMode === 'byok' && (
               <>
-                <label className="set-label">Offline Model Quality</label>
+                <label className="set-label">Provider</label>
+                <div className="ai-seg">
+                  <button className={byokProvider === 'groq' ? 'active' : ''} onClick={() => setByokProvider('groq')}>Groq (Fastest / Free Tier)</button>
+                  <button className={byokProvider === 'openai' ? 'active' : ''} onClick={() => setByokProvider('openai')}>OpenAI</button>
+                </div>
+                <label className="set-label">{byokProvider === 'openai' ? 'OpenAI API Key (sk-...)' : 'Groq API Key (gsk_...)'}</label>
+                <input
+                  type="password"
+                  className="set-input"
+                  value={byokKey}
+                  onChange={(e) => setByokKey(e.target.value)}
+                  placeholder={byokProvider === 'openai' ? 'sk-...' : 'gsk_... (console.groq.com)'}
+                />
+              </>
+            )}
+
+            {planMode === 'offline' && (
+              <>
+                <label className="set-label">Local Model Quality</label>
                 <div className="ai-seg">
                   <button className={modelTier === 'fast' ? 'active' : ''} onClick={() => setModelTier('fast')}>Fast</button>
                   <button className={modelTier === 'balanced' ? 'active' : ''} onClick={() => setModelTier('balanced')}>Balanced</button>
-                  <button className={modelTier === 'pro' ? 'active' : ''} onClick={() => setModelTier('pro')}>High Accuracy</button>
+                  <button className={modelTier === 'pro' ? 'active' : ''} onClick={() => setModelTier('pro')}>High</button>
                 </div>
               </>
             )}
 
-            <label className="set-label">Spoken Language Priority</label>
+            {planMode !== 'offline' && (
+              <>
+                <label className="set-label">Document Writing Style</label>
+                <div className="ai-seg">
+                  <button className={outputStyle === 'pro_en' ? 'active' : ''} onClick={() => setOutputStyle('pro_en')}>Clean Executive English</button>
+                  <button className={outputStyle === 'original' ? 'active' : ''} onClick={() => setOutputStyle('original')}>Keep Original Language</button>
+                </div>
+              </>
+            )}
+
+            <label className="set-label">Spoken Language</label>
             <div className="ai-seg">
               <button className={lang === 'auto' ? 'active' : ''} onClick={() => setLang('auto')}>Auto (Hinglish)</button>
               <button className={lang === 'hi' ? 'active' : ''} onClick={() => setLang('hi')}>Hindi</button>
@@ -435,13 +442,8 @@ export default function App() {
 
           <section className="ai-card">
             <h4>Custom Vocabulary</h4>
-            <p className="set-hint">Add names, companies, or domain terms so Shadow spells them accurately.</p>
-            <textarea
-              className="set-textarea"
-              rows={3}
-              value={customVocab}
-              onChange={(e) => setCustomVocab(e.target.value)}
-            />
+            <p className="set-hint">Names, companies, or domain terms so Shadow spells them with 100% accuracy.</p>
+            <textarea className="set-textarea" rows={3} value={customVocab} onChange={(e) => setCustomVocab(e.target.value)} />
           </section>
         </main>
       )}
@@ -449,23 +451,17 @@ export default function App() {
       {/* LIVE VIEW */}
       {view === 'live' && (
         <>
-          {engineMode === 'offline' && (
-            <div className="offline-warn-bar" onClick={() => setView('settings')}>
-              Offline Basic Mode active (no deep AI synthesis). <strong>Tap to enable Turbo AI &rarr;</strong>
-            </div>
-          )}
-
           {hasContent && (
             <div className="ai-subbar">
               <div className="ai-seg">
                 <button className={liveTab === 'doc' ? 'active' : ''} onClick={() => setLiveTab('doc')}>
                   <FileText size={11} /> Notes
                 </button>
-                <button className={liveTab === 'transcript' ? 'active' : ''} onClick={() => setLiveTab('transcript')}>
+                <button className={liveTab === 'captions' ? 'active' : ''} onClick={() => setLiveTab('captions')}>
                   Captions ({transcript.length})
                 </button>
               </div>
-              {liveTab === 'transcript' ? (
+              {liveTab === 'captions' ? (
                 <div className="ai-search-wrap">
                   <Search size={12} />
                   <input value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} placeholder="Search captions..." />
@@ -473,9 +469,9 @@ export default function App() {
               ) : (
                 <div className="doc-status-ind">
                   {synthesizing ? (
-                    <span className="synth-badge"><Sparkles size={10} /> Refining insights...</span>
+                    <span className="synth-badge"><Sparkles size={10} /> Organizing...</span>
                   ) : (
-                    <span className="ready-badge">{engineMode === 'turbo' ? 'Turbo AI' : 'Offline Basic'}</span>
+                    <span className="ready-badge">{planBadge}</span>
                   )}
                 </div>
               )}
@@ -485,15 +481,13 @@ export default function App() {
           <main className="ap-stage">
             {notice && <div className="ap-notice">{notice}</div>}
 
-            {listening && engineMode === 'offline' && !whisperState.ready && whisperState.msg && (
+            {listening && planMode === 'offline' && !whisperState.ready && whisperState.msg && (
               <div className="ap-download-card">
                 <div className="ap-dl-row">
                   <span><Cpu size={12} /> {whisperState.msg}</span>
                   <span>{whisperState.progress}%</span>
                 </div>
-                <div className="ap-dl-track">
-                  <div className="ap-dl-fill" style={{ width: `${whisperState.progress}%` }} />
-                </div>
+                <div className="ap-dl-track"><div className="ap-dl-fill" style={{ width: `${whisperState.progress}%` }} /></div>
               </div>
             )}
 
@@ -503,10 +497,10 @@ export default function App() {
                   <div className="doc-header-row">
                     <h1 className="doc-title">{livingDoc?.title || 'Synthesizing key insights...'}</h1>
                     <div className="ai-export-row">
-                      <button className="ai-export-btn wa" onClick={() => copyWithFeedback(formatLivingDocWhatsApp(livingDoc), 'wa')}>
+                      <button className="ai-export-btn wa" onClick={() => copyWithFeedback(formatDocWhatsApp(livingDoc), 'wa')}>
                         <MessageSquare size={11} /> {copiedType === 'wa' ? 'Copied' : 'WhatsApp'}
                       </button>
-                      <button className="ai-export-btn mail" onClick={() => copyWithFeedback(formatLivingDocEmail(livingDoc), 'mail')}>
+                      <button className="ai-export-btn mail" onClick={() => copyWithFeedback(formatDocEmail(livingDoc), 'mail')}>
                         <Mail size={11} /> {copiedType === 'mail' ? 'Copied' : 'Email'}
                       </button>
                     </div>
@@ -555,13 +549,13 @@ export default function App() {
             ) : listening ? (
               <div className="ap-calm-center">
                 <div className={`ap-pulse-orb ${speaking ? 'speaking' : ''}`} />
-                <h2>Listening in {mode.charAt(0).toUpperCase() + mode.slice(1)} Mode...</h2>
-                <p>Live captions will appear below in seconds; deep structured notes build automatically above.</p>
+                <h2>Listening ({mode.charAt(0).toUpperCase() + mode.slice(1)})...</h2>
+                <p>Live captions stream below; structured, high-signal notes organize automatically above.</p>
               </div>
             ) : (
               <div className="ap-calm-center">
                 <h2>Shadow</h2>
-                <p>YouTube-speed live captions + deep, structured insights for meetings, lectures, and podcasts.</p>
+                <p>Invisible AI that turns meetings, lectures, and podcasts into organized living documents.</p>
                 <button className="ap-primary-pill big" onClick={startListening}>
                   <Radio size={14} /> Start Listening
                 </button>
@@ -569,13 +563,10 @@ export default function App() {
             )}
           </main>
 
-          {/* YOUTUBE-STYLE LIVE CAPTION BAR */}
           {(listening || liveCaption) && (
             <div className="live-caption-bar">
               <span className={`cap-dot ${speaking ? 'active' : ''}`} />
-              <span className="cap-text">
-                {liveCaption || (speaking ? 'Hearing speech...' : 'Waiting for audio...')}
-              </span>
+              <span className="cap-text">{liveCaption || (speaking ? 'Hearing speech...' : 'Waiting for audio...')}</span>
             </div>
           )}
 
@@ -585,9 +576,7 @@ export default function App() {
               <input value={saveTitle} onChange={(e) => setSaveTitle(e.target.value)} autoFocus />
               <div className="ap-save-actions">
                 <button className="ap-ghost-pill" onClick={() => setShowSaveBar(false)}>Cancel</button>
-                <button className="ap-primary-pill flex1" onClick={confirmPermanentSave}>
-                  <Save size={13} /> Save to Vault
-                </button>
+                <button className="ap-primary-pill flex1" onClick={confirmPermanentSave}><Save size={13} /> Save to Vault</button>
               </div>
             </div>
           )}
@@ -599,20 +588,12 @@ export default function App() {
               ) : (
                 <button className="ap-primary-pill" onClick={startListening}><Radio size={13} /> Listen</button>
               )}
-
-              <button className="ap-save-btn flex1" disabled={!hasContent} onClick={openSavePermission}>
+              <button className="ap-save-btn flex1" disabled={!hasContent} onClick={() => { setSaveTitle(livingDoc?.title || `Session ${nowTime()}`); setShowSaveBar(true); }}>
                 <Save size={13} /> Save Document
               </button>
-
-              <button
-                className="ap-icon-square"
-                disabled={!livingDoc}
-                onClick={() => copyWithFeedback(formatLivingDocMarkdown(livingDoc), 'md')}
-                title="Copy Markdown"
-              >
+              <button className="ap-icon-square" disabled={!livingDoc} onClick={() => copyWithFeedback(formatDocMarkdown(livingDoc), 'md')} title="Copy Markdown">
                 {copiedType === 'md' ? <Check size={14} /> : <Copy size={14} />}
               </button>
-
               <button className="ap-icon-square danger" disabled={!hasContent} onClick={discardTemporary} title="Wipe RAM">
                 <Trash2 size={14} />
               </button>
@@ -629,8 +610,8 @@ export default function App() {
               <div className="ap-section-head">
                 <button className="ap-text-btn" onClick={() => setOpenSavedId(null)}>&larr; Vault</button>
                 <div className="ap-mini-actions">
-                  <button className="ap-text-btn" onClick={() => copyWithFeedback(formatLivingDocWhatsApp(activeSaved.doc), 'wa')}>WhatsApp</button>
-                  <button className="ap-text-btn" onClick={() => copyWithFeedback(formatLivingDocEmail(activeSaved.doc), 'mail')}>Email</button>
+                  <button className="ap-text-btn" onClick={() => copyWithFeedback(formatDocWhatsApp(activeSaved.doc), 'wa')}>WhatsApp</button>
+                  <button className="ap-text-btn" onClick={() => copyWithFeedback(formatDocEmail(activeSaved.doc), 'mail')}>Email</button>
                   <button className="ap-text-btn" onClick={() => downloadDoc(activeSaved.doc)}><Download size={12} /> .md</button>
                 </div>
               </div>
@@ -643,7 +624,7 @@ export default function App() {
               ))}
               {activeSaved.doc?.actions?.length > 0 && (
                 <section className="doc-callout action">
-                  <h4>Actionable Takeaways</h4>
+                  <h4>Action Items</h4>
                   <ul>{activeSaved.doc.actions.map((a, i) => <li key={i}>{a}</li>)}</ul>
                 </section>
               )}
