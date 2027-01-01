@@ -77,7 +77,7 @@ export function cleanSpeechText(raw) {
     [/\b(chat gpt)\b/gi, 'ChatGPT'],
     [/\b(lacks|lacs)\b/gi, 'lakhs'],
     [/\b(crores?|karor)\b/gi, 'crore'],
-    [/\b(rupees|rupee)\b/gi, '₹'],
+    [/\b(rupees|rupee)\b/gi, '\u20B9'],
     [/\b(saas|sas)\b/gi, 'SaaS'],
     [/\b(api|a\.p\.i)\b/gi, 'API'],
     [/\b(ai|a\.i)\b/gi, 'AI'],
@@ -235,4 +235,61 @@ export function querySessionMemory(query, bullets) {
     .sort((a, b) => b.score - a.score)
     .slice(0, 8)
     .map((x) => x.b);
+}
+export function buildWhatsAppSummary(bullets, title = 'Meeting Brief') {
+  const brief = buildExecutiveBrief(bullets);
+  const lines = [`*${title}*`, `_Captured privately via Shadow AI_`, ''];
+  if (brief.takeaways.length) {
+    lines.push('*Key Takeaways:*');
+    brief.takeaways.forEach((b) => lines.push(`- ${b.text}`));
+    lines.push('');
+  }
+  if (brief.actions.length) {
+    lines.push('*Action Items:*');
+    brief.actions.forEach((b) => lines.push(`- [ ] ${b.text}`));
+    lines.push('');
+  }
+  if (brief.decisions.length) {
+    lines.push('*Decisions:*');
+    brief.decisions.forEach((b) => lines.push(`- ${b.text}`));
+    lines.push('');
+  }
+  if (brief.metrics.length) {
+    lines.push(`*Key Numbers & Dates:* ${brief.metrics.join(' | ')}`);
+  }
+  return lines.join('\n').trim();
+}
+
+export function buildFollowUpEmail(bullets, title = 'Meeting Recap & Next Steps') {
+  const brief = buildExecutiveBrief(bullets);
+  const lines = [
+    `Subject: Recap & Next Steps - ${title}`,
+    '',
+    'Hi Team,',
+    '',
+    'Thanks for the conversation today. Here is a crisp summary of what we discussed and our next steps:',
+    ''
+  ];
+  if (brief.takeaways.length) {
+    lines.push('Key Highlights:');
+    brief.takeaways.forEach((b) => lines.push(`- ${b.text}`));
+    lines.push('');
+  }
+  if (brief.actions.length) {
+    lines.push('Action Items:');
+    brief.actions.forEach((b) => lines.push(`- ${b.text}`));
+    lines.push('');
+  }
+  if (brief.decisions.length) {
+    lines.push('Decisions Finalized:');
+    brief.decisions.forEach((b) => lines.push(`- ${b.text}`));
+    lines.push('');
+  }
+  if (brief.risks.length) {
+    lines.push('Open Risks / Blockers:');
+    brief.risks.forEach((b) => lines.push(`- ${b.text}`));
+    lines.push('');
+  }
+  lines.push('Please let me know if I missed anything.', '', 'Best regards,');
+  return lines.join('\n');
 }

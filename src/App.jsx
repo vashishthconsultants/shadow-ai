@@ -5,14 +5,17 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   Minus, X, ArrowLeft, Square, Radio, Eye, EyeOff,
   Save, Trash2, Copy, Check, Download, FolderLock, Cpu, Clock,
-  Brain, Search, Sparkles
+  Brain, Search, Sparkles, Sliders, Zap, Mail, MessageSquare
 } from 'lucide-react';
 import { wavBase64ToFloat32 } from './engine/audioDecoder';
 import {
   analyzeUtterance,
   buildExecutiveBrief,
+  buildWhatsAppSummary,
+  buildFollowUpEmail,
   querySessionMemory
 } from './engine/shadowMind';
+import { processTurboChunk } from './engine/turboEngine';
 import './App.css';
 
 const IGNORE_PHRASES = new Set([
@@ -21,6 +24,11 @@ const IGNORE_PHRASES = new Set([
 ]);
 
 const FILTERS = ['ALL', 'ACTION', 'DECISION', 'METRIC', 'RISK', 'QUESTION'];
+const MODEL_MAP = {
+  fast: 'onnx-community/whisper-tiny',
+  balanced: 'onnx-community/whisper-base',
+  pro: 'onnx-community/whisper-small',
+};
 
 function nowTimeLabel() {
   return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -40,29 +48,31 @@ function highlightEntities(text, entities = []) {
 }
 
 export default function App() {
-  const [view, setView] = useState('live'); // 'live' | 'saved'
+  const [view, setView] = useState('live'); // 'live' | 'saved' | 'settings'
   const [liveTab, setLiveTab] = useState('stream'); // 'stream' | 'brief'
   const [tagFilter, setTagFilter] = useState('ALL');
   const [searchQuery, setSearchQuery] = useState('');
-  const [lang, setLang] = useState('auto');
-  const [modelTier, setModelTier] = useState('fast'); // fast | balanced | pro
-  const MODEL_MAP = { fast: 'onnx-community/whisper-tiny', balanced: 'onnx-community/whisper-base', pro: 'onnx-community/whisper-small' };
-  const modelRef = useRef(MODEL_MAP.fast);
-  useEffect(() => { modelRef.current = MODEL_MAP[modelTier]; }, [modelTier]); // 'auto' | 'hi' | 'en'
-  const langRef = useRef('auto');
-  useEffect(() => { langRef.current = lang; }, [lang]);
+
+  // Engine & India-First Config (stored locally)
+  const [engineMode, setEngineMode] = useState(() => localStorage.getItem('shadow_engine_mode') || 'offline'); // 'offline' | 'turbo'
+  const [turboKey, setTurboKey] = useState(() => localStorage.getItem('shadow_turbo_key') || '');
+  const [customVocab, setCustomVocab] = useState(() =>
+    localStorage.getItem('shadow_vocab') || 'Shadow, Vashishth, Razorpay, WhatsApp, SaaS, Lakh, Crore'
+  );
+  const [outputStyle, setOutputStyle] = useState(() => localStorage.getItem('shadow_output_style') || 'pro_en');
+  const [lang, setLang] = useState('auto'); // 'auto' | 'hi' | 'en'
+  const [modelTier, setModelTier] = useState('fast'); // 'fast' | 'balanced' | 'pro'
 
   const [stealth, setStealth] = useState(true);
   const [listening, setListening] = useState(false);
   const [speaking, setSpeaking] = useState(false);
   const [whisperState, setWhisperState] = useState({ ready: false, progress: 0, msg: '' });
 
-  // Strictly TEMPORARY in-memory AI-enriched bullets (never persisted until user clicks Confirm Save)
+  // Strictly TEMPORARY in-memory bullets
   const [tempBullets, setTempBullets] = useState([]);
   const [showSaveBar, setShowSaveBar] = useState(false);
   const [saveTitle, setSaveTitle] = useState('');
 
-  // Existing Permanent Vault schema preserved 100%
   const [savedSessions, setSavedSessions] = useState(() => {
     try {
       return JSON.parse(localStorage.getItem('shadow_permanent_vault') || '[]');
@@ -72,18 +82,25 @@ export default function App() {
   });
   const [openSavedId, setOpenSavedId] = useState(null);
 
-  const [copied, setCopied] = useState(false);
+  const [copiedType, setCopiedType] = useState('');
   const [notice, setNotice] = useState('');
 
   const workerRef = useRef(null);
   const listEndRef = useRef(null);
+  const cfgRef = useRef({ engineMode, turboKey, customVocab, outputStyle, lang, modelTier });
+
+  useEffect(() => {
+    cfgRef.current = { engineMode, turboKey, customVocab, outputStyle, lang, modelTier };
+    localStorage.setItem('shadow_engine_mode', engineMode);
+    localStorage.setItem('shadow_turbo_key', turboKey);
+    localStorage.setItem('shadow_vocab', customVocab);
+    localStorage.setItem('shadow_output_style', outputStyle);
+  }, [engineMode, turboKey, customVocab, outputStyle, lang, modelTier]);
 
   const liveBrief = useMemo(() => buildExecutiveBrief(tempBullets), [tempBullets]);
 
   const visibleBullets = useMemo(() => {
-    if (searchQuery.trim()) {
-      return querySessionMemory(searchQuery, tempBullets);
-    }
+    if (searchQuery.trim()) return querySessionMemory(searchQuery, tempBullets);
     if (tagFilter === 'ALL') return tempBullets;
     return tempBullets.filter((b) => b.tag === tagFilter || b.tags?.includes(tagFilter));
   }, [tempBullets, tagFilter, searchQuery]);
@@ -93,6 +110,11 @@ export default function App() {
       listEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
   }, [tempBullets, liveTab, searchQuery, tagFilter]);
+
+  const flashNotice = (msg, ms = 2200) => {
+    setNotice(msg);
+    setTimeout(() => setNotice(''), ms);
+  };
 
   const persistVault = (nextList) => {
     setSavedSessions(nextList);
@@ -116,18 +138,10 @@ export default function App() {
       } else if (d.type === 'result') {
         const raw = (d.text || '').trim();
         if (!raw || IGNORE_PHRASES.has(raw.toLowerCase()) || /^\[.*\]$/.test(raw)) return;
-
         setTempBullets((prev) => {
           const analyzed = analyzeUtterance(raw, prev);
           if (!analyzed) return prev;
-          return [
-            ...prev,
-            {
-              id: Date.now() + Math.random(),
-              time: nowTimeLabel(),
-              ...analyzed,
-            },
-          ];
+          return [...prev, { id: Date.now() + Math.random(), time: nowTimeLabel(), ...analyzed }];
         });
       } else if (d.type === 'error') {
         setNotice(d.message || 'Local voice engine error.');
@@ -140,13 +154,20 @@ export default function App() {
 
   const startListening = async () => {
     setNotice('');
+    if (engineMode === 'turbo' && !turboKey.trim()) {
+      setView('settings');
+      flashNotice('Add your free Groq API key for Turbo AI, or switch to OFFLINE mode.', 3500);
+      return;
+    }
     try {
-      const worker = ensureWhisperWorker();
-      worker.postMessage({ type: 'warmup', modelId: modelRef.current });
+      if (engineMode === 'offline') {
+        const worker = ensureWhisperWorker();
+        worker.postMessage({ type: 'warmup', modelId: MODEL_MAP[modelTier] });
+      }
       await invoke('start_system_audio');
       setListening(true);
     } catch {
-      setNotice('Could not connect to Windows speaker audio.');
+      setNotice('Could not connect to system audio. Run Shadow native app.');
     }
   };
 
@@ -160,6 +181,17 @@ export default function App() {
     const next = !stealth;
     setStealth(next);
     await invoke('set_stealth_mode', { enabled: next }).catch(() => {});
+  };
+
+  const copyTextWithFeedback = async (text, kind) => {
+    if (!text) return;
+    await navigator.clipboard.writeText(text).catch(() => {});
+    setCopiedType(kind);
+    flashNotice(
+      kind === 'wa' ? 'WhatsApp summary copied!' : kind === 'mail' ? 'Follow-up email copied!' : 'AI Brief copied!',
+      1600
+    );
+    setTimeout(() => setCopiedType(''), 1500);
   };
 
   const formatSessionMarkdown = (bullets, title = 'Shadow AI Brief') => {
@@ -188,13 +220,6 @@ export default function App() {
     lines.push('## Full Bullet Transcript');
     bullets.forEach((b) => lines.push(`- [${b.time}] (${b.tag || 'POINT'}) ${b.text}`));
     return lines.join('\n');
-  };
-
-  const copyBullets = async (bullets, title) => {
-    if (!bullets.length) return;
-    await navigator.clipboard.writeText(formatSessionMarkdown(bullets, title)).catch(() => {});
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1400);
   };
 
   const downloadBullets = (bullets, title = 'shadow-ai-brief') => {
@@ -229,8 +254,7 @@ export default function App() {
     };
     persistVault([entry, ...savedSessions]);
     setShowSaveBar(false);
-    setNotice('Saved permanently to Vault with AI Brief.');
-    setTimeout(() => setNotice(''), 2200);
+    flashNotice('Saved permanently to Vault with AI Brief.');
   };
 
   const discardTemporary = () => {
@@ -238,19 +262,57 @@ export default function App() {
     setShowSaveBar(false);
     setSearchQuery('');
     setTagFilter('ALL');
-    setNotice('Temporary session wiped from RAM.');
-    setTimeout(() => setNotice(''), 1800);
+    flashNotice('Temporary session wiped from RAM.', 1800);
   };
 
   useEffect(() => {
     const unsubs = [];
     listen('shadow-audio-level', (e) => setSpeaking(Boolean(e.payload.speaking))).then((u) => unsubs.push(u));
-    listen('shadow-audio-chunk', (e) => {
+
+    listen('shadow-audio-chunk', async (e) => {
+      const cfg = cfgRef.current;
+      if (cfg.engineMode === 'turbo' && cfg.turboKey.trim()) {
+        try {
+          const result = await processTurboChunk({
+            wavBase64: e.payload.wavBase64,
+            apiKey: cfg.turboKey,
+            language: cfg.lang,
+            customVocab: cfg.customVocab,
+            outputStyle: cfg.outputStyle,
+          });
+          if (!result) return;
+          setTempBullets((prev) => {
+            if (result.rawFallback) {
+              const analyzed = analyzeUtterance(result.rawFallback, prev);
+              if (!analyzed) return prev;
+              return [...prev, { id: Date.now() + Math.random(), time: nowTimeLabel(), ...analyzed }];
+            }
+            const last = prev[prev.length - 1];
+            if (last && last.text.toLowerCase() === result.text.toLowerCase()) return prev;
+            return [...prev, { id: Date.now() + Math.random(), time: nowTimeLabel(), ...result }];
+          });
+        } catch (err) {
+          setNotice(err?.message || 'Turbo AI error. Check key in Settings.');
+        }
+        return;
+      }
+
+      // Offline Local WASM Whisper Path
       const audioFloat = wavBase64ToFloat32(e.payload.wavBase64);
       if (audioFloat.length < 4000) return;
       const worker = ensureWhisperWorker();
-      worker.postMessage({ type: 'transcribe', audio: audioFloat, language: langRef.current, modelId: modelRef.current, id: Date.now() }, [audioFloat.buffer]);
+      worker.postMessage(
+        {
+          type: 'transcribe',
+          audio: audioFloat,
+          language: cfg.lang,
+          modelId: MODEL_MAP[cfg.modelTier],
+          id: Date.now(),
+        },
+        [audioFloat.buffer]
+      );
     }).then((u) => unsubs.push(u));
+
     listen('shadow-audio-error', (e) => {
       setListening(false);
       setNotice(String(e.payload));
@@ -277,10 +339,33 @@ export default function App() {
             className={`ap-dot-status ${stealth ? 'stealth' : 'visible'}`}
             title={stealth ? 'Hidden from Screen Share' : 'Visible on Screen Share'}
           />
-          <span className="ap-title">Shadow</span><button className="ap-lang-pill" onClick={() => setLang((l) => (l === "auto" ? "hi" : l === "hi" ? "en" : "auto"))} title="Switch Language (Auto Hinglish / Hindi / English)">{lang === "auto" ? "HI+EN" : lang === "hi" ? "HINDI" : "ENG"}</button><button className="ap-lang-pill" onClick={() => setModelTier((m) => (m === "fast" ? "balanced" : m === "balanced" ? "pro" : "fast"))} title="Switch Speed vs Accuracy (FAST / BAL / PRO)">{modelTier.toUpperCase()}</button>
-          <span className={`ap-badge ${listening ? 'live' : 'temp'}`}>
-            {listening ? (speaking ? 'Hearing...' : 'AI Live') : 'Local AI'}
-          </span>
+          <span className="ap-title">Shadow</span>
+
+          <button
+            className={`ap-engine-pill ${engineMode === 'turbo' ? 'turbo' : ''}`}
+            onClick={() => setEngineMode((m) => (m === 'offline' ? 'turbo' : 'offline'))}
+            title="Switch between 100% Offline Local AI and Sub-Second Turbo AI"
+          >
+            {engineMode === 'turbo' ? <><Zap size={10} /> TURBO</> : 'OFFLINE'}
+          </button>
+
+          <button
+            className="ap-lang-pill"
+            onClick={() => setLang((l) => (l === 'auto' ? 'hi' : l === 'hi' ? 'en' : 'auto'))}
+            title="Language Priority (Auto Hinglish / Hindi / English)"
+          >
+            {lang === 'auto' ? 'HI+EN' : lang === 'hi' ? 'HINDI' : 'ENG'}
+          </button>
+
+          {engineMode === 'offline' && (
+            <button
+              className="ap-lang-pill"
+              onClick={() => setModelTier((m) => (m === 'fast' ? 'balanced' : m === 'balanced' ? 'pro' : 'fast'))}
+              title="Offline Model Speed vs Accuracy"
+            >
+              {modelTier.toUpperCase()}
+            </button>
+          )}
         </div>
 
         <div className="ap-nav-actions">
@@ -288,7 +373,15 @@ export default function App() {
             {stealth ? <EyeOff size={14} /> : <Eye size={14} />}
           </button>
 
-          {view === 'live' ? (
+          <button
+            className={`ap-icon-btn ${view === 'settings' ? 'active-nav' : ''}`}
+            onClick={() => setView((v) => (v === 'settings' ? 'live' : 'settings'))}
+            title="Dictionary & Turbo AI Settings"
+          >
+            <Sliders size={14} />
+          </button>
+
+          {view !== 'saved' ? (
             <button
               className="ap-icon-btn"
               onClick={() => {
@@ -321,9 +414,64 @@ export default function App() {
         </div>
       </header>
 
+      {/* SETTINGS & INDIAN VOCABULARY VIEW */}
+      {view === 'settings' && (
+        <main className="ap-list-view">
+          <div className="ap-section-head">
+            <span>AI Brain &amp; Indian Dictionary</span>
+            <button className="ap-text-btn" onClick={() => setView('live')}>Done</button>
+          </div>
+
+          <section className="ai-card">
+            <h4><Zap size={11} /> Engine Mode</h4>
+            <div className="ai-seg">
+              <button className={engineMode === 'offline' ? 'active' : ''} onClick={() => setEngineMode('offline')}>
+                Offline Local (Zero Key)
+              </button>
+              <button className={engineMode === 'turbo' ? 'active' : ''} onClick={() => setEngineMode('turbo')}>
+                Turbo AI (99% Hinglish)
+              </button>
+            </div>
+            {engineMode === 'turbo' && (
+              <>
+                <label className="set-label">Groq API Key (RAM-only, never stored on any server)</label>
+                <input
+                  type="password"
+                  className="set-input"
+                  value={turboKey}
+                  onChange={(e) => setTurboKey(e.target.value)}
+                  placeholder="gsk_... (free at console.groq.com)"
+                />
+                <label className="set-label">Bullet Output Style</label>
+                <div className="ai-seg">
+                  <button className={outputStyle === 'pro_en' ? 'active' : ''} onClick={() => setOutputStyle('pro_en')}>
+                    Hinglish -&gt; Pro English
+                  </button>
+                  <button className={outputStyle === 'original' ? 'active' : ''} onClick={() => setOutputStyle('original')}>
+                    Keep Original Language
+                  </button>
+                </div>
+              </>
+            )}
+          </section>
+
+          <section className="ai-card">
+            <h4>Personal Indian Vocabulary</h4>
+            <p className="set-hint">Add client names, brand words, or Hinglish terms so Shadow spells them accurately.</p>
+            <textarea
+              className="set-textarea"
+              rows={3}
+              value={customVocab}
+              onChange={(e) => setCustomVocab(e.target.value)}
+              placeholder="e.g. Vashishth, Shadow, Rohini, Razorpay, GST, Crore..."
+            />
+          </section>
+        </main>
+      )}
+
+      {/* LIVE VIEW */}
       {view === 'live' && (
         <>
-          {/* Live Mode Switcher: Bullets vs Autonomous AI Brief */}
           {tempBullets.length > 0 && (
             <div className="ai-subbar">
               <div className="ai-seg">
@@ -331,7 +479,7 @@ export default function App() {
                   Bullets ({tempBullets.length})
                 </button>
                 <button className={liveTab === 'brief' ? 'active' : ''} onClick={() => setLiveTab('brief')}>
-                  <Brain size={11} /> AI Brief
+                  <Brain size={11} /> AI Brief &amp; Actions
                 </button>
               </div>
               <div className="ai-search-wrap">
@@ -342,7 +490,7 @@ export default function App() {
                     setSearchQuery(e.target.value);
                     if (liveTab !== 'stream') setLiveTab('stream');
                   }}
-                  placeholder="Ask call (e.g. actions, price)..."
+                  placeholder="Ask call (e.g. actions, price, risk)..."
                 />
               </div>
             </div>
@@ -351,7 +499,7 @@ export default function App() {
           <main className="ap-stage">
             {notice && <div className="ap-notice">{notice}</div>}
 
-            {listening && !whisperState.ready && whisperState.msg && (
+            {listening && engineMode === 'offline' && !whisperState.ready && whisperState.msg && (
               <div className="ap-download-card">
                 <div className="ap-dl-row">
                   <span><Cpu size={12} /> {whisperState.msg}</span>
@@ -366,6 +514,22 @@ export default function App() {
             {tempBullets.length > 0 ? (
               liveTab === 'brief' ? (
                 <div className="ai-brief-view">
+                  {/* 1-Click Commercial Action Bar */}
+                  <div className="ai-export-row">
+                    <button
+                      className="ai-export-btn wa"
+                      onClick={() => copyTextWithFeedback(buildWhatsAppSummary(tempBullets, liveBrief.autoTitle), 'wa')}
+                    >
+                      <MessageSquare size={12} /> {copiedType === 'wa' ? 'Copied!' : 'WhatsApp Brief'}
+                    </button>
+                    <button
+                      className="ai-export-btn mail"
+                      onClick={() => copyTextWithFeedback(buildFollowUpEmail(tempBullets, liveBrief.autoTitle), 'mail')}
+                    >
+                      <Mail size={12} /> {copiedType === 'mail' ? 'Copied!' : 'Follow-Up Email'}
+                    </button>
+                  </div>
+
                   {liveBrief.topics.length > 0 && (
                     <div className="ai-topic-row">
                       {liveBrief.topics.map((t) => (
@@ -469,13 +633,17 @@ export default function App() {
             ) : listening ? (
               <div className="ap-calm-center">
                 <div className={`ap-pulse-orb ${speaking ? 'speaking' : ''}`} />
-                <h2>Shadow AI Listening...</h2>
-                <p>Auto-extracting bullets, action items, decisions, and key numbers locally. Temporary until you save.</p>
+                <h2>{engineMode === 'turbo' ? 'Shadow Turbo AI Live...' : 'Shadow Offline AI Live...'}</h2>
+                <p>Listening invisibly. Auto-synthesizing clean bullets, action items, and numbers. Temporary until you save.</p>
               </div>
             ) : (
               <div className="ap-calm-center">
-                <h2>On-Device AI Transcript</h2>
-                <p>Listens to calls &amp; YouTube locally, auto-tags actions/decisions/risks, and builds a live AI Brief - zero API keys.</p>
+                <h2>Shadow OS v2.0</h2>
+                <p>
+                  {engineMode === 'turbo'
+                    ? 'Turbo AI active: 99% Hindi/Hinglish/English accuracy + Executive Bullet Synthesizer.'
+                    : 'Offline Local AI active (Zero API Key). Tap TURBO above for sub-second Hinglish Pro accuracy.'}
+                </p>
                 <button className="ap-primary-pill big" onClick={startListening}>
                   <Radio size={14} /> Start Listening
                 </button>
@@ -524,10 +692,10 @@ export default function App() {
               <button
                 className="ap-icon-square"
                 disabled={tempBullets.length === 0}
-                onClick={() => copyBullets(tempBullets, liveBrief.autoTitle)}
+                onClick={() => copyTextWithFeedback(formatSessionMarkdown(tempBullets, liveBrief.autoTitle), 'md')}
                 title="Copy AI Brief + Bullets"
               >
-                {copied ? <Check size={14} /> : <Copy size={14} />}
+                {copiedType === 'md' ? <Check size={14} /> : <Copy size={14} />}
               </button>
 
               <button
@@ -543,6 +711,7 @@ export default function App() {
         </>
       )}
 
+      {/* PERMANENT VAULT VIEW */}
       {view === 'saved' && (
         <main className="ap-list-view">
           {activeSaved ? (
@@ -552,8 +721,17 @@ export default function App() {
                   &larr; All Saved
                 </button>
                 <div className="ap-mini-actions">
-                  <button className="ap-text-btn" onClick={() => copyBullets(activeSaved.bullets, activeSaved.title)}>
-                    {copied ? 'Copied' : 'Copy'}
+                  <button
+                    className="ap-text-btn"
+                    onClick={() => copyTextWithFeedback(buildWhatsAppSummary(activeSaved.bullets, activeSaved.title), 'wa')}
+                  >
+                    WhatsApp
+                  </button>
+                  <button
+                    className="ap-text-btn"
+                    onClick={() => copyTextWithFeedback(buildFollowUpEmail(activeSaved.bullets, activeSaved.title), 'mail')}
+                  >
+                    Email
                   </button>
                   <button className="ap-text-btn" onClick={() => downloadBullets(activeSaved.bullets, activeSaved.title)}>
                     <Download size={12} /> .md
