@@ -1,37 +1,34 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
-  Minus, X, ArrowLeft, Square, Radio, Eye, EyeOff,
-  Save, Trash2, Copy, Check, Download, FolderLock, Cpu, Clock,
-  Search, Sliders, Zap, Mail, MessageSquare, FileText, BookOpen, Video, Users, Sparkles, CreditCard, Key
+  Minus, X, Radio, Square, Eye, EyeOff, Copy, Check, Trash2,
+  List, Mic, BookMarked, RotateCcw, Headphones, Sliders, Sparkles,
+  FolderLock, Save, Download, ArrowLeft, Clock, MessageSquare, Mail,
+  Users, BookOpen, Video, CreditCard, Key, Cpu, Minimize2, Maximize2, Send, Ghost
 } from 'lucide-react';
-import { wavBase64ToFloat32 } from './engine/audioDecoder';
-import { analyzeUtterance, querySessionMemory, isNearDuplicate, stripRepetitionLoops } from './engine/shadowMind';
+import { float32ToWavBase64 } from './engine/audioUtils';
+import { extractBulletsPureAlgo, appendWithoutOverlap } from './engine/pureAlgo';
+import { DEFAULT_DICTIONARY, DEFAULT_SNIPPETS, applyFlowVoiceInput } from './engine/flowAlgo';
+import { SerialAudioQueue } from './engine/serialQueue';
+import { playStartChime, playStopChime, playSuccessChime } from './engine/tactileSound';
+import { clearModelCache, getActiveModelLabel } from './engine/modelRegistry';
+import { APP_VERSION, checkForAppUpdate } from './engine/autoUpdater';
 import {
+  PROVIDERS,
   BILLING_CHECKOUT_URL,
-  transcribeCloud,
-  synthesizeLivingDocCloud,
-  synthesizeOfflineDoc,
+  transcribeWithFailover,
+  generateAIDocument,
+  polishFlowTextAI,
+  askCallAI,
   formatDocMarkdown,
   formatDocWhatsApp,
   formatDocEmail,
 } from './engine/aiRouter';
 import './App.css';
 
-const IGNORE_PHRASES = new Set([
-  'thank you.', 'thank you', 'thanks for watching.', 'thanks for watching!',
-  '[blank_audio]', '(blank audio)', 'you', 'you.', 'bye.', 'bye', '...', '.', ''
-]);
-
-const MODEL_MAP = {
-  fast: 'onnx-community/whisper-tiny',
-  balanced: 'onnx-community/whisper-base',
-  pro: 'onnx-community/whisper-small',
-};
-
-const MODES = [
+const DOC_MODES = [
   { id: 'meeting', label: 'Meeting', icon: Users },
   { id: 'study', label: 'Study', icon: BookOpen },
   { id: 'video', label: 'Video', icon: Video },
@@ -41,253 +38,380 @@ function nowTime() {
   return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
-export default function App() {
-  const [view, setView] = useState('live'); // 'live' | 'saved' | 'settings'
-  const [liveTab, setLiveTab] = useState('doc'); // 'doc' | 'captions'
-  const [mode, setMode] = useState(() => localStorage.getItem('shadow_mode') || 'video');
-  const [searchQuery, setSearchQuery] = useState('');
+function loadJson(key, fallback) {
+  try {
+    const v = localStorage.getItem(key);
+    return v ? JSON.parse(v) : fallback;
+  } catch {
+    return fallback;
+  }
+}
 
-  // Commercial Plan & Engine Config
-  const [planMode, setPlanMode] = useState(() => localStorage.getItem('shadow_plan_mode') || 'byok'); // 'pro' | 'byok' | 'offline'
-  const [licenseKey, setLicenseKey] = useState(() => localStorage.getItem('shadow_license_key') || '');
-  const [byokProvider, setByokProvider] = useState(() => localStorage.getItem('shadow_byok_provider') || 'groq');
-  const [byokKey, setByokKey] = useState(() => localStorage.getItem('shadow_turbo_key') || '');
-  const [customVocab, setCustomVocab] = useState(() =>
-    localStorage.getItem('shadow_vocab') || 'Shadow, Vashishth, Razorpay, WhatsApp, SaaS, Lakh, Crore'
+function LiveWave({ rms, active }) {
+  const level = active ? Math.min(1, Math.max(0.15, rms * 14)) : 0.12;
+  const heights = [0.45, 0.85, 1.0, 0.72, 0.4];
+  return (
+    <div className={`live-wave ${active ? 'active' : ''}`} aria-hidden="true">
+      {heights.map((m, i) => (
+        <span key={i} style={{ height: `${Math.round(4 + level * m * 14)}px` }} />
+      ))}
+    </div>
   );
-  const [outputStyle, setOutputStyle] = useState(() => localStorage.getItem('shadow_output_style') || 'pro_en');
-  const [lang, setLang] = useState(() => localStorage.getItem('shadow_lang') || 'auto');
-  const [modelTier, setModelTier] = useState(() => localStorage.getItem('shadow_model_tier') || 'balanced');
+}
 
+export default function App() {
+  const [view, setView] = useState('main'); // 'main' | 'settings' | 'vault'
+  const [compact, setCompact] = useState(false); // Dynamic Island Pill Mode
+  const [ghostMode, setGhostMode] = useState(false);
+
+  const [appMode, setAppMode] = useState('shadow'); // 'shadow' | 'flow'
+  const [shadowTab, setShadowTab] = useState('captions'); // 'captions' | 'notes'
+  const [docMode, setDocMode] = useState(() => localStorage.getItem('sh5_doc_mode') || 'video');
+  const [flowSub, setFlowSub] = useState('pad'); // 'pad' | 'dict'
+
+  // Universal Multi-Provider Config
+  const [provider, setProvider] = useState(() => localStorage.getItem('sh5_provider') || 'gemini');
+  const [keys, setKeys] = useState(() =>
+    loadJson('sh5_keys', { gemini: '', groq: '', openai: '', deepseek: '' })
+  );
+  const [licenseKey, setLicenseKey] = useState(() => localStorage.getItem('sh5_license') || '');
+  const [lang, setLang] = useState(() => localStorage.getItem('sh5_lang') || 'auto');
+  const [outputStyle, setOutputStyle] = useState(() => localStorage.getItem('sh5_style') || 'pro_en');
+  const [autoCopyFlow, setAutoCopyFlow] = useState(() => localStorage.getItem('sh5_autocopy') !== 'false');
+  const [customVocab, setCustomVocab] = useState(
+    () => localStorage.getItem('sh5_vocab') || 'Shadow, Vashishth, Razorpay, WhatsApp, SaaS, Lakh, Crore'
+  );
+  const [nativeReady, setNativeReady] = useState(false);
+  const [customModel, setCustomModel] = useState(() => localStorage.getItem('sh5_custom_model') || '');
+  const [updateInfo, setUpdateInfo] = useState(null);
+
+  // Stealth & Status
   const [stealth, setStealth] = useState(true);
+  const [notice, setNotice] = useState('');
+  const [copiedType, setCopiedType] = useState('');
+
+  // Shadow (System Audio) â€” Strictly RAM-first
   const [listening, setListening] = useState(false);
   const [speaking, setSpeaking] = useState(false);
-  const [synthesizing, setSynthesizing] = useState(false);
-  const [liveCaption, setLiveCaption] = useState('');
-  const [whisperState, setWhisperState] = useState({ ready: false, progress: 0, msg: '' });
+  const [audioRms, setAudioRms] = useState(0);
+  const [captionText, setCaptionText] = useState('');
+  const [algoBullets, setAlgoBullets] = useState([]);
+  const [aiDoc, setAiDoc] = useState(null);
+  const [busyAI, setBusyAI] = useState(false);
 
-  const [transcript, setTranscript] = useState([]);
-  const [livingDoc, setLivingDoc] = useState(null);
+  // Live "Ask This Call" Q&A
+  const [askInput, setAskInput] = useState('');
+  const [askAnswer, setAskAnswer] = useState('');
+  const [asking, setAsking] = useState(false);
+
+  // Permanent Vault
   const [showSaveBar, setShowSaveBar] = useState(false);
   const [saveTitle, setSaveTitle] = useState('');
+  const [vault, setVault] = useState(() => loadJson('sh5_vault', []));
+  const [openVaultId, setOpenVaultId] = useState(null);
 
-  const [savedSessions, setSavedSessions] = useState(() => {
-    try { return JSON.parse(localStorage.getItem('shadow_permanent_vault') || '[]'); } catch { return []; }
-  });
-  const [openSavedId, setOpenSavedId] = useState(null);
-  const [copiedType, setCopiedType] = useState('');
-  const [notice, setNotice] = useState('');
+  // Wispr Flow (Mic Dictation)
+  const [micRecording, setMicRecording] = useState(false);
+  const [flowText, setFlowText] = useState('');
+  const [flowHistory, setFlowHistory] = useState([]);
+  const [flowBadge, setFlowBadge] = useState('');
+  const [dictionary, setDictionary] = useState(() => loadJson('sh5_dict', DEFAULT_DICTIONARY));
+  const [snippets, setSnippets] = useState(() => loadJson('sh5_snip', DEFAULT_SNIPPETS));
+  const [newSpoken, setNewSpoken] = useState('');
+  const [newExact, setNewExact] = useState('');
+  const [newTrig, setNewTrig] = useState('');
+  const [newExp, setNewExp] = useState('');
 
-  const workerRef = useRef(null);
-  const pendingLinesRef = useRef([]);
-  const docRef = useRef(null);
-  const transcriptRef = useRef([]);
-  const synthBusyRef = useRef(false);
-  const cfgRef = useRef({ planMode, licenseKey, byokProvider, byokKey, customVocab, outputStyle, lang, modelTier, mode });
-
-  useEffect(() => {
-    cfgRef.current = { planMode, licenseKey, byokProvider, byokKey, customVocab, outputStyle, lang, modelTier, mode };
-    localStorage.setItem('shadow_mode', mode);
-    localStorage.setItem('shadow_plan_mode', planMode);
-    localStorage.setItem('shadow_license_key', licenseKey);
-    localStorage.setItem('shadow_byok_provider', byokProvider);
-    localStorage.setItem('shadow_turbo_key', byokKey);
-    localStorage.setItem('shadow_vocab', customVocab);
-    localStorage.setItem('shadow_output_style', outputStyle);
-    localStorage.setItem('shadow_lang', lang);
-    localStorage.setItem('shadow_model_tier', modelTier);
-  }, [planMode, licenseKey, byokProvider, byokKey, customVocab, outputStyle, lang, modelTier, mode]);
-
-  useEffect(() => { docRef.current = livingDoc; }, [livingDoc]);
-  useEffect(() => { transcriptRef.current = transcript; }, [transcript]);
+  const cfgRef = useRef({ provider, keys, licenseKey, lang, outputStyle, customVocab, autoCopyFlow, customModel });
+  const captionRef = useRef('');
+  const flowRef = useRef({ flowText, flowHistory, dictionary, snippets });
+  const mediaRecRef = useRef(null);
+  const micChunksRef = useRef([]);
+  const endRef = useRef(null);
+  const queueRef = useRef(null);
 
   useEffect(() => {
-    if (planMode === 'offline' && transcript.length > 0) {
-      setLivingDoc(synthesizeOfflineDoc(transcript, mode));
+    invoke('check_native_whisper').then((ok) => setNativeReady(Boolean(ok))).catch(() => {});
+    checkForAppUpdate().then((info) => { if (info) setUpdateInfo(info); });
+  }, []);
+
+  useEffect(() => {
+    cfgRef.current = { provider, keys, licenseKey, lang, outputStyle, customVocab, autoCopyFlow, customModel };
+    localStorage.setItem('sh5_custom_model', customModel);
+    localStorage.setItem('sh5_provider', provider);
+    localStorage.setItem('sh5_keys', JSON.stringify(keys));
+    localStorage.setItem('sh5_license', licenseKey);
+    localStorage.setItem('sh5_lang', lang);
+    localStorage.setItem('sh5_style', outputStyle);
+    localStorage.setItem('sh5_vocab', customVocab);
+    localStorage.setItem('sh5_doc_mode', docMode);
+    localStorage.setItem('sh5_autocopy', String(autoCopyFlow));
+  }, [provider, keys, licenseKey, lang, outputStyle, customVocab, docMode, autoCopyFlow, customModel]);
+
+  useEffect(() => { captionRef.current = captionText; }, [captionText]);
+
+  useEffect(() => {
+    flowRef.current = { flowText, flowHistory, dictionary, snippets };
+    localStorage.setItem('sh5_dict', JSON.stringify(dictionary));
+    localStorage.setItem('sh5_snip', JSON.stringify(snippets));
+  }, [flowText, flowHistory, dictionary, snippets]);
+
+  useEffect(() => {
+    if (!compact && view === 'main' && appMode === 'shadow' && shadowTab === 'captions') {
+      endRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [transcript, planMode, mode]);
+  }, [captionText, compact, view, appMode, shadowTab]);
 
-  const visibleTranscript = useMemo(() => {
-    if (!searchQuery.trim()) return transcript;
-    return querySessionMemory(searchQuery, transcript);
-  }, [transcript, searchQuery]);
-
-  const flashNotice = (msg, ms = 2400) => {
+  const flashNotice = (msg, ms = 2600) => {
     setNotice(msg);
     setTimeout(() => setNotice(''), ms);
   };
 
-  const persistVault = (next) => {
-    setSavedSessions(next);
-    try { localStorage.setItem('shadow_permanent_vault', JSON.stringify(next)); } catch {}
+  const flashBadge = (msg) => {
+    if (!msg) return;
+    setFlowBadge(msg);
+    setTimeout(() => setFlowBadge(''), 1800);
   };
 
-  const runCloudSynthesis = async () => {
-    const cfg = cfgRef.current;
-    if (cfg.planMode === 'offline' || synthBusyRef.current || pendingLinesRef.current.length === 0) return;
-
-    synthBusyRef.current = true;
-    setSynthesizing(true);
-    const batch = [...pendingLinesRef.current];
-    pendingLinesRef.current = [];
-
-    try {
-      const updated = await synthesizeLivingDocCloud({ cfg, currentDoc: docRef.current, newLines: batch });
-      if (updated) setLivingDoc(updated);
-    } catch {
-      pendingLinesRef.current = [...batch, ...pendingLinesRef.current];
-    } finally {
-      synthBusyRef.current = false;
-      setSynthesizing(false);
-    }
+  const saveVaultList = (next) => {
+    setVault(next);
+    try { localStorage.setItem('sh5_vault', JSON.stringify(next)); } catch {}
   };
 
-  useEffect(() => {
-    const timer = setInterval(() => {
-      if (pendingLinesRef.current.length > 0) runCloudSynthesis();
-    }, 45000);
-    return () => clearInterval(timer);
-  }, []);
-
-  const ensureWhisperWorker = () => {
-    if (workerRef.current) return workerRef.current;
-    const w = new Worker(new URL('./workers/whisper.worker.js', import.meta.url), { type: 'module' });
-    w.onmessage = (ev) => {
-      const d = ev.data || {};
-      if (d.type === 'status') setWhisperState({ ready: false, progress: d.progress || 0, msg: d.message || '' });
-      else if (d.type === 'ready') setWhisperState({ ready: true, progress: 100, msg: '' });
-      else if (d.type === 'result') {
-        const raw = (d.text || '').trim();
-        if (!raw || IGNORE_PHRASES.has(raw.toLowerCase()) || /^\[.*\]$/.test(raw)) return;
-        setLiveCaption(raw);
-        setTranscript((prev) => {
-          const analyzed = analyzeUtterance(raw, prev);
-          if (!analyzed) return prev;
-          return [...prev, { id: Date.now() + Math.random(), time: nowTime(), ...analyzed }];
-        });
-      } else if (d.type === 'error') setNotice(d.message || 'Local voice engine error.');
-    };
-    workerRef.current = w;
-    return w;
+  const isConfigured = () => {
+    const c = cfgRef.current;
+    if (c.provider === 'offline') return true;
+    if (c.provider === 'pro') return Boolean(c.licenseKey?.trim());
+    return Boolean(c.keys?.[c.provider]?.trim());
   };
 
-  const startListening = async () => {
+  const toggleCompact = async (nextVal) => {
+    const target = typeof nextVal === 'boolean' ? nextVal : !compact;
+    setCompact(target);
+    if (!target) setView('main');
+    await invoke('set_compact_mode', { compact: target }).catch(() => {});
+  };
+
+  // --- SHADOW SYSTEM AUDIO ---
+  const startSystemAudio = async () => {
     setNotice('');
-    if (planMode === 'byok' && !byokKey.trim()) {
+    if (!isConfigured()) {
+      if (compact) await toggleCompact(false);
       setView('settings');
-      flashNotice('Add your API key (BYOK), activate Shadow Pro, or switch to Offline.', 3500);
-      return;
-    }
-    if (planMode === 'pro' && !licenseKey.trim()) {
-      setView('settings');
-      flashNotice('Enter your Shadow Pro License Key or click Upgrade.', 3500);
+      flashNotice('Add an API key (Gemini / Groq / OpenAI / DeepSeek) or select Offline C++.', 3200);
       return;
     }
     try {
-      if (planMode === 'offline') {
-        const worker = ensureWhisperWorker();
-        worker.postMessage({ type: 'warmup', modelId: MODEL_MAP[modelTier] });
-      }
       await invoke('start_system_audio');
       setListening(true);
+      playStartChime();
     } catch {
-      setNotice('Could not connect to system audio. Run Shadow native app.');
+      setNotice('Could not connect to system audio. Run inside Shadow Desktop.');
     }
   };
 
-  const stopListening = async () => {
+  const stopSystemAudio = async () => {
     await invoke('stop_system_audio').catch(() => {});
+    queueRef.current?.clear();
     setListening(false);
     setSpeaking(false);
-    if (pendingLinesRef.current.length > 0) runCloudSynthesis();
+    setAudioRms(0);
+    playStopChime();
   };
 
-  const toggleStealth = async () => {
-    const next = !stealth;
-    setStealth(next);
-    await invoke('set_stealth_mode', { enabled: next }).catch(() => {});
+  // --- NOTES GENERATION ---
+  const handlePureAlgoBullets = () => {
+    const list = extractBulletsPureAlgo(captionRef.current);
+    setAlgoBullets(list);
+    setAiDoc(null);
+    if (!list.length) flashNotice('Capture captions first.');
+    else playSuccessChime();
   };
 
-  const copyWithFeedback = async (text, kind) => {
-    if (!text) return;
-    await navigator.clipboard.writeText(text).catch(() => {});
-    setCopiedType(kind);
-    flashNotice(kind === 'wa' ? 'WhatsApp brief copied.' : kind === 'mail' ? 'Email draft copied.' : 'Document copied.', 1600);
-    setTimeout(() => setCopiedType(''), 1500);
+  const handleGenerateAIDoc = async () => {
+    if (!captionRef.current.trim()) return;
+    if (cfgRef.current.provider === 'offline') {
+      handlePureAlgoBullets();
+      return;
+    }
+    if (!isConfigured()) {
+      setView('settings');
+      flashNotice('Add your API key in Settings to synthesize AI Notes.', 3000);
+      return;
+    }
+    setBusyAI(true);
+    setNotice('');
+    try {
+      const doc = await generateAIDocument({
+        transcriptText: captionRef.current,
+        mode: docMode,
+        cfg: cfgRef.current,
+      });
+      setAiDoc(doc);
+      playSuccessChime();
+    } catch (err) {
+      setNotice(err?.message || 'AI synthesis failed.');
+    } finally {
+      setBusyAI(false);
+    }
   };
 
-  const downloadDoc = (doc) => {
-    if (!doc) return;
-    const blob = new Blob([formatDocMarkdown(doc)], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${(doc.title || 'shadow-doc').toLowerCase().replace(/[^a-z0-9]+/g, '-')}.md`;
-    a.click();
-    URL.revokeObjectURL(url);
+  // --- ASK THIS CALL ---
+  const handleAskCall = async (e) => {
+    e?.preventDefault();
+    const q = askInput.trim();
+    if (!q || !captionRef.current.trim()) return;
+    if (cfgRef.current.provider === 'offline') {
+      flashNotice('Switch to Gemini, Groq, OpenAI, or DeepSeek in Settings for Ask Call.', 3000);
+      return;
+    }
+    setAsking(true);
+    try {
+      const ans = await askCallAI({ transcriptText: captionRef.current, question: q, cfg: cfgRef.current });
+      setAskAnswer(ans);
+      setAskInput('');
+    } catch (err) {
+      setNotice(err?.message || 'Ask Call failed.');
+    } finally {
+      setAsking(false);
+    }
   };
 
-  const confirmPermanentSave = () => {
-    const docToSave = livingDoc || synthesizeOfflineDoc(transcript, mode);
-    const entry = {
-      id: `sv_${Date.now()}`,
-      title: saveTitle.trim() || docToSave.title || 'Saved Document',
-      mode,
-      savedAt: new Date().toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
-      doc: { ...docToSave, title: saveTitle.trim() || docToSave.title },
-      transcript,
-    };
-    persistVault([entry, ...savedSessions]);
-    setShowSaveBar(false);
-    flashNotice('Document saved to Vault.');
-  };
-
-  const discardTemporary = () => {
-    setTranscript([]);
-    setLivingDoc(null);
-    setLiveCaption('');
-    pendingLinesRef.current = [];
-    setShowSaveBar(false);
-    setSearchQuery('');
-    flashNotice('Session wiped from RAM.', 1600);
-  };
-
-  useEffect(() => {
-    const unsubs = [];
-    listen('shadow-audio-level', (e) => setSpeaking(Boolean(e.payload.speaking))).then((u) => unsubs.push(u));
-
-    listen('shadow-audio-chunk', async (e) => {
-      const cfg = cfgRef.current;
-      if (cfg.planMode !== 'offline') {
+  // --- WISPR FLOW MIC DICTATION ---
+  const startFlowMic = async () => {
+    if (micRecording) return;
+    if (!isConfigured()) {
+      if (compact) await toggleCompact(false);
+      setView('settings');
+      flashNotice('Add an API key or select Offline C++ in Settings.', 3200);
+      return;
+    }
+    setNotice('');
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      micChunksRef.current = [];
+      const rec = new MediaRecorder(stream);
+      rec.ondataavailable = (e) => { if (e.data.size > 0) micChunksRef.current.push(e.data); };
+      rec.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(micChunksRef.current, { type: rec.mimeType || 'audio/webm' });
+        if (blob.size < 800) return;
         try {
-          const recentCtx = transcriptRef.current.slice(-3).map((t) => t.text).join(' ');
-          const rawText = await transcribeCloud({ wavBase64: e.payload.wavBase64, cfg, recentContext: recentCtx });
-          const cleanRaw = stripRepetitionLoops(rawText); if (!cleanRaw) return; if (transcriptRef.current.slice(-3).some((t) => isNearDuplicate(t.text, cleanRaw))) return;
-
-          setLiveCaption(cleanRaw);
-          setTranscript((prev) => [
-            ...prev,
-            { id: Date.now() + Math.random(), time: nowTime(), text: cleanRaw, tag: 'POINT' },
-          ]);
-          pendingLinesRef.current.push(cleanRaw);
-
-          const words = pendingLinesRef.current.join(' ').split(/\s+/).length;
-          if ((!docRef.current && words >= 12) || words >= 95) {
-            runCloudSynthesis();
+          flashBadge('Typing...');
+          const buf = await blob.arrayBuffer();
+          const actx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+          const decoded = await actx.decodeAudioData(buf);
+          const f32 = new Float32Array(decoded.getChannelData(0));
+          actx.close().catch(() => {});
+          const wavBase64 = float32ToWavBase64(f32, 16000);
+          const rawText = await transcribeWithFailover({
+            wavBase64,
+            cfg: cfgRef.current,
+            recentContext: flowRef.current.flowText.slice(-180),
+            onFailover: (fb) => flashNotice(`Switched seamlessly to ${fb.toUpperCase()}`, 2200),
+          });
+          const st = flowRef.current;
+          const res = applyFlowVoiceInput(st.flowText, rawText, st.flowHistory, st.dictionary, st.snippets);
+          setFlowText(res.text);
+          setFlowHistory(res.history);
+          if (cfgRef.current.autoCopyFlow && res.text) {
+            navigator.clipboard.writeText(res.text).catch(() => {});
+            flashBadge(`${res.badge} Â· Copied`);
+          } else {
+            flashBadge(res.badge);
           }
+          playSuccessChime();
         } catch (err) {
-          setNotice(err?.message || 'AI Engine error. Check Settings.');
+          setNotice(String(err?.message || err));
         }
-        return;
-      }
+      };
+      mediaRecRef.current = rec;
+      rec.start();
+      setMicRecording(true);
+      playStartChime();
+    } catch {
+      setNotice('Microphone permission denied.');
+    }
+  };
 
-      const audioFloat = wavBase64ToFloat32(e.payload.wavBase64);
-      if (audioFloat.length < 4000) return;
-      const worker = ensureWhisperWorker();
-      worker.postMessage(
-        { type: 'transcribe', audio: audioFloat, language: cfg.lang, modelId: MODEL_MAP[cfg.modelTier], id: Date.now() },
-        [audioFloat.buffer]
-      );
+  const stopFlowMic = () => {
+    if (mediaRecRef.current && mediaRecRef.current.state !== 'inactive') {
+      mediaRecRef.current.stop();
+    }
+    setMicRecording(false);
+    playStopChime();
+  };
+
+  const handleFlowAIPolish = async (style) => {
+    if (!flowText.trim()) return;
+    if (cfgRef.current.provider === 'offline') {
+      flashNotice('Select a cloud provider in Settings to use AI Polish.', 2800);
+      return;
+    }
+    setBusyAI(true);
+    try {
+      const polished = await polishFlowTextAI({ text: flowText, style, cfg: cfgRef.current });
+      setFlowHistory((h) => [...h.slice(-25), flowText]);
+      setFlowText(polished);
+      if (cfgRef.current.autoCopyFlow) navigator.clipboard.writeText(polished).catch(() => {});
+      flashBadge('Polished Â· Copied');
+      playSuccessChime();
+    } catch (err) {
+      setNotice(err?.message || 'AI polish failed.');
+    } finally {
+      setBusyAI(false);
+    }
+  };
+
+  // Hold Spacebar in Flow Pad
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (compact || view !== 'main' || appMode !== 'flow' || flowSub !== 'pad') return;
+      if (e.code === 'Space' && !e.repeat && document.activeElement?.tagName !== 'TEXTAREA' && document.activeElement?.tagName !== 'INPUT') {
+        e.preventDefault();
+        startFlowMic();
+      }
+    };
+    const onKeyUp = (e) => {
+      if (appMode === 'flow' && e.code === 'Space' && micRecording) {
+        e.preventDefault();
+        stopFlowMic();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [compact, view, appMode, flowSub, micRecording]);
+
+  // Listen to Rust Audio Events + Global Shortcuts (with FIFO Serial Queue!)
+  useEffect(() => {
+    const queue = new SerialAudioQueue({
+      maxPending: 5,
+      onError: (msg) => setNotice(msg),
+    });
+    queueRef.current = queue;
+
+    const unsubs = [];
+    listen('shadow-audio-level', (e) => {
+      setSpeaking(Boolean(e.payload.speaking));
+      setAudioRms(Number(e.payload.rms || 0));
+    }).then((u) => unsubs.push(u));
+
+    listen('shadow-audio-chunk', (e) => {
+      const wavBase64 = e.payload.wavBase64;
+      queue.enqueue(async () => {
+        const text = await transcribeWithFailover({
+          wavBase64,
+          cfg: cfgRef.current,
+          recentContext: captionRef.current.slice(-200),
+          onFailover: (fb) => flashNotice(`Auto-failover to ${fb.toUpperCase()}`, 2200),
+        });
+        if (!text) return;
+        setCaptionText((prev) => (prev ? `${prev} ${text}` : text));
+      });
     }).then((u) => unsubs.push(u));
 
     listen('shadow-audio-error', (e) => {
@@ -295,356 +419,319 @@ export default function App() {
       setNotice(String(e.payload));
     }).then((u) => unsubs.push(u));
 
+    // Wire Ctrl+Shift+Space (Instant Synthesize Now!)
+    listen('shadow-hotkey-action', async () => {
+      await toggleCompact(false);
+      setView('main');
+      setAppMode('shadow');
+      setShadowTab('notes');
+      if (captionRef.current.trim()) {
+        handleGenerateAIDoc();
+      }
+    }).then((u) => unsubs.push(u));
+
+    // Wire Ctrl+Shift+G (Ghost Click-Through indicator)
+    listen('shadow-ghost-changed', (e) => {
+      setGhostMode(Boolean(e.payload));
+    }).then((u) => unsubs.push(u));
+
     return () => {
+      queue.clear();
       unsubs.forEach((u) => u());
       invoke('stop_system_audio').catch(() => {});
-      workerRef.current?.terminate();
     };
   }, []);
 
-  const activeSaved = savedSessions.find((s) => s.id === openSavedId) || null;
-  const hasContent = Boolean(livingDoc || transcript.length > 0);
-  const planBadge = planMode === 'pro' ? 'Shadow Pro' : planMode === 'byok' ? 'BYOK Cloud' : 'Offline';
+  const toggleStealth = async () => {
+    const next = !stealth;
+    setStealth(next);
+    await invoke('set_stealth_mode', { enabled: next }).catch(() => {});
+  };
+
+  const copyText = async (txt, kind = 'main') => {
+    if (!txt) return;
+    await navigator.clipboard.writeText(txt).catch(() => {});
+    setCopiedType(kind);
+    playSuccessChime();
+    flashNotice(kind === 'wa' ? 'WhatsApp brief copied.' : kind === 'mail' ? 'Email draft copied.' : 'Copied.', 1500);
+    setTimeout(() => setCopiedType(''), 1400);
+  };
+
+  const downloadMd = (docObj, fallbackTitle = 'shadow-notes') => {
+    const md = docObj
+      ? formatDocMarkdown(docObj)
+      : `# ${fallbackTitle}\n\n${algoBullets.length ? algoBullets.map((b) => `- ${b}`).join('\n') : captionText}`;
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${(docObj?.title || fallbackTitle).toLowerCase().replace(/[^a-z0-9]+/g, '-')}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const confirmVaultSave = () => {
+    const entry = {
+      id: `v_${Date.now()}`,
+      title: saveTitle.trim() || aiDoc?.title || `Session ${nowTime()}`,
+      savedAt: new Date().toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
+      mode: docMode,
+      doc: aiDoc,
+      bullets: algoBullets,
+      captions: captionText,
+    };
+    saveVaultList([entry, ...vault]);
+    setShowSaveBar(false);
+    playSuccessChime();
+    flashNotice('Saved to Vault.');
+  };
+
+  const activeVaultItem = vault.find((v) => v.id === openVaultId) || null;
+  const activeProviderLabel = PROVIDERS.find((p) => p.id === provider)?.label || provider;
+
+  // === DYNAMIC ISLAND COMPACT PILL MODE (Steve Jobs Minimalism) ===
+  if (compact) {
+    return (
+      <div className={`island-pill ${ghostMode ? 'ghost-ring' : ''}`} data-tauri-drag-region>
+        <span className={`ap-dot-status ${stealth ? 'stealth' : 'visible'}`} />
+        <LiveWave rms={audioRms} active={listening && speaking} />
+        <span className="island-label" data-tauri-drag-region>
+          {listening ? (speaking ? 'Capturing...' : 'Listening') : 'Shadow'}
+        </span>
+        <div className="island-actions">
+          {listening ? (
+            <button className="island-btn stop" onClick={stopSystemAudio} title="Stop"><Square size={10} /></button>
+          ) : (
+            <button className="island-btn play" onClick={startSystemAudio} title="Listen"><Radio size={11} /></button>
+          )}
+          <button className="island-btn" onClick={() => toggleCompact(false)} title="Expand Shadow">
+            <Maximize2 size={11} />
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
-    <div className="ap-window">
+    <div className={`ap-window ${ghostMode ? 'ghost-ring' : ''}`}>
+      {/* CALM, ZERO-CLUTTER HEADER */}
       <header className="ap-header" data-tauri-drag-region>
         <div className="ap-brand" data-tauri-drag-region>
           <span className={`ap-dot-status ${stealth ? 'stealth' : 'visible'}`} title={stealth ? 'Stealth Active' : 'Visible'} />
-          <span className="ap-title">Shadow</span>
           <div className="mode-switcher">
-            {MODES.map((m) => {
-              const Icon = m.icon;
-              return (
-                <button key={m.id} className={`mode-pill ${mode === m.id ? 'active' : ''}`} onClick={() => setMode(m.id)}>
-                  <Icon size={10} /> {m.label}
-                </button>
-              );
-            })}
+            <button className={`mode-pill ${appMode === 'shadow' && view === 'main' ? 'active' : ''}`} onClick={() => { setAppMode('shadow'); setView('main'); }}>
+              <Headphones size={10} /> Shadow
+            </button>
+            <button className={`mode-pill ${appMode === 'flow' && view === 'main' ? 'active' : ''}`} onClick={() => { setAppMode('flow'); setView('main'); }}>
+              <Mic size={10} /> Flow
+            </button>
           </div>
+          {listening && <LiveWave rms={audioRms} active={speaking} />}
+          {ghostMode && <span className="ghost-tag"><Ghost size={10} /> Ghost</span>}
         </div>
 
         <div className="ap-nav-actions">
+          <button className="ap-icon-btn" onClick={() => toggleCompact(true)} title="Dynamic Island Pill Mode">
+            <Minimize2 size={13} />
+          </button>
           <button className="ap-icon-btn" onClick={toggleStealth} title="Toggle Screen-Share Stealth">
             {stealth ? <EyeOff size={14} /> : <Eye size={14} />}
           </button>
-          <button
-            className={`ap-icon-btn ${view === 'settings' ? 'active-nav' : ''}`}
-            onClick={() => setView((v) => (v === 'settings' ? 'live' : 'settings'))}
-            title="Billing, API Key & Vocabulary"
-          >
+          <button className={`ap-icon-btn ${view === 'settings' ? 'active-nav' : ''}`} onClick={() => setView((v) => (v === 'settings' ? 'main' : 'settings'))} title="Settings & API Keys">
             <Sliders size={14} />
           </button>
-          {view !== 'saved' ? (
-            <button className="ap-icon-btn" onClick={() => { setOpenSavedId(null); setView('saved'); }} title={`Vault (${savedSessions.length})`}>
-              <FolderLock size={14} />
-            </button>
-          ) : (
-            <button className="ap-icon-btn" onClick={() => { setOpenSavedId(null); setView('live'); }} title="Back">
-              <ArrowLeft size={14} />
-            </button>
-          )}
+          <button className={`ap-icon-btn ${view === 'vault' ? 'active-nav' : ''}`} onClick={() => { setOpenVaultId(null); setView((v) => (v === 'vault' ? 'main' : 'vault')); }} title={`Vault (${vault.length})`}>
+            <FolderLock size={14} />
+          </button>
           <button className="ap-icon-btn" onClick={() => getCurrentWindow().minimize().catch(() => {})}><Minus size={14} /></button>
           <button className="ap-icon-btn close-btn" onClick={() => getCurrentWindow().close().catch(() => {})}><X size={14} /></button>
         </div>
       </header>
 
-      {/* SETTINGS: BILLING + BYOK + VOCABULARY */}
+      {/* === SETTINGS === */}
       {view === 'settings' && (
         <main className="ap-list-view">
           <div className="ap-section-head">
-            <span>Billing, API &amp; Intelligence</span>
-            <button className="ap-text-btn" onClick={() => setView('live')}>Done</button>
+            <span>Intelligence, Keys &amp; Billing</span>
+            <button className="ap-text-btn" onClick={() => setView('main')}>Done</button>
           </div>
 
           <section className="ai-card">
-            <h4><Zap size={11} /> Choose Access Mode</h4>
-            <div className="ai-seg">
-              <button className={planMode === 'pro' ? 'active' : ''} onClick={() => setPlanMode('pro')}>
-                <CreditCard size={10} /> Shadow Pro
-              </button>
-              <button className={planMode === 'byok' ? 'active' : ''} onClick={() => setPlanMode('byok')}>
-                <Key size={10} /> Own API Key
-              </button>
-              <button className={planMode === 'offline' ? 'active' : ''} onClick={() => setPlanMode('offline')}>
-                Offline
-              </button>
+            <h4><Key size={11} /> Primary Engine (Auto-Failover Enabled)</h4>
+            <div className="prov-grid">
+              {PROVIDERS.map((p) => (
+                <button key={p.id} className={`prov-btn ${provider === p.id ? 'active' : ''}`} onClick={() => setProvider(p.id)}>
+                  <strong>{p.label}</strong>
+                </button>
+              ))}
             </div>
+            <p className="set-hint">{PROVIDERS.find((p) => p.id === provider)?.desc}</p>
 
-            {planMode === 'pro' && (
+            {provider === 'gemini' && (
+              <>
+                <label className="set-label">Google Gemini API Key (aistudio.google.com)</label>
+                <input type="password" className="set-input" value={keys.gemini} onChange={(e) => setKeys({ ...keys, gemini: e.target.value })} placeholder="AIzaSy..." />
+              </>
+            )}
+            {provider === 'groq' && (
+              <>
+                <label className="set-label">Groq API Key (console.groq.com)</label>
+                <input type="password" className="set-input" value={keys.groq} onChange={(e) => setKeys({ ...keys, groq: e.target.value })} placeholder="gsk_..." />
+              </>
+            )}
+            {provider === 'openai' && (
+              <>
+                <label className="set-label">OpenAI API Key (platform.openai.com)</label>
+                <input type="password" className="set-input" value={keys.openai} onChange={(e) => setKeys({ ...keys, openai: e.target.value })} placeholder="sk-..." />
+              </>
+            )}
+            {provider === 'deepseek' && (
+              <>
+                <label className="set-label">DeepSeek API Key (platform.deepseek.com)</label>
+                <input type="password" className="set-input" value={keys.deepseek} onChange={(e) => setKeys({ ...keys, deepseek: e.target.value })} placeholder="sk-..." />
+              </>
+            )}
+            {provider === 'pro' && (
               <div className="billing-box">
-                <p className="set-hint">
-                  Zero API setup. Sub-second Hindi/English/Hinglish accuracy &amp; deep Living Documents powered by Shadow Cloud.
-                </p>
                 <div className="billing-row">
-                  <span className="price-tag">{'\u20B9'}299 / month</span>
-                  <a className="upgrade-btn" href={BILLING_CHECKOUT_URL} target="_blank" rel="noreferrer">
-                    Upgrade / Buy Key &rarr;
-                  </a>
+                  <span className="price-tag"><CreditCard size={13} /> {'\u20B9'}299 / month</span>
+                  <a className="upgrade-btn" href={BILLING_CHECKOUT_URL} target="_blank" rel="noreferrer">Buy Shadow Pro &rarr;</a>
                 </div>
-                <label className="set-label">Shadow Pro License Key</label>
-                <input
-                  type="password"
-                  className="set-input"
-                  value={licenseKey}
-                  onChange={(e) => setLicenseKey(e.target.value)}
-                  placeholder="SHDW-PRO-XXXX-XXXX"
-                />
+                <label className="set-label">License Key</label>
+                <input type="password" className="set-input" value={licenseKey} onChange={(e) => setLicenseKey(e.target.value)} placeholder="SHDW-PRO-XXXX-XXXX" />
               </div>
             )}
-
-            {planMode === 'byok' && (
-              <>
-                <label className="set-label">Provider</label>
-                <div className="ai-seg">
-                  <button className={byokProvider === 'groq' ? 'active' : ''} onClick={() => setByokProvider('groq')}>Groq (Fastest / Free Tier)</button>
-                  <button className={byokProvider === 'openai' ? 'active' : ''} onClick={() => setByokProvider('openai')}>OpenAI</button>
-                </div>
-                <label className="set-label">{byokProvider === 'openai' ? 'OpenAI API Key (sk-...)' : 'Groq API Key (gsk_...)'}</label>
-                <input
-                  type="password"
-                  className="set-input"
-                  value={byokKey}
-                  onChange={(e) => setByokKey(e.target.value)}
-                  placeholder={byokProvider === 'openai' ? 'sk-...' : 'gsk_... (console.groq.com)'}
-                />
-              </>
+            {provider === 'offline' && (
+              <div className="offline-box">
+                <Cpu size={13} />
+                <span>Native C++: <strong>{nativeReady ? 'Installed & Ready' : 'Run setup-native-engine.ps1'}</strong></span>
+              </div>
             )}
+            <div className="model-health-row">
+              <span className="set-hint">
+                Active Model: <strong>{customModel.trim() || getActiveModelLabel(provider, 'asr')}</strong>
+              </span>
+              <button
+                className="ap-text-btn"
+                onClick={() => {
+                  clearModelCache();
+                  flashNotice('Model cache refreshed â€” will auto-discover latest models on next call.');
+                }}
+              >
+                Refresh Models
+              </button>
+            </div>
+            <label className="set-label">Optional Model Override (leave blank for Auto-Discovery)</label>
+            <input
+              className="set-input"
+              value={customModel}
+              onChange={(e) => setCustomModel(e.target.value)}
+              placeholder="Auto (recommended â€” never breaks on deprecations)"
+            />
+          </section>
 
-            {planMode === 'offline' && (
-              <>
-                <label className="set-label">Local Model Quality</label>
-                <div className="ai-seg">
-                  <button className={modelTier === 'fast' ? 'active' : ''} onClick={() => setModelTier('fast')}>Fast</button>
-                  <button className={modelTier === 'balanced' ? 'active' : ''} onClick={() => setModelTier('balanced')}>Balanced</button>
-                  <button className={modelTier === 'pro' ? 'active' : ''} onClick={() => setModelTier('pro')}>High</button>
-                </div>
-              </>
-            )}
+          {updateInfo && (
+            <section className="ai-card update-card">
+              <div className="billing-row">
+                <span className="price-tag">Update Available: v{updateInfo.version}</span>
+                <a className="upgrade-btn" href={updateInfo.url} target="_blank" rel="noreferrer">Download &rarr;</a>
+              </div>
+              <p className="set-hint">Current version: v{APP_VERSION}. Download the latest release from GitHub.</p>
+            </section>
+          )}
 
-            {planMode !== 'offline' && (
-              <>
-                <label className="set-label">Document Writing Style</label>
-                <div className="ai-seg">
-                  <button className={outputStyle === 'pro_en' ? 'active' : ''} onClick={() => setOutputStyle('pro_en')}>Clean Executive English</button>
-                  <button className={outputStyle === 'original' ? 'active' : ''} onClick={() => setOutputStyle('original')}>Keep Original Language</button>
-                </div>
-              </>
-            )}
-
+          <section className="ai-card">
+            <h4>Preferences &amp; Shortcuts</h4>
             <label className="set-label">Spoken Language</label>
             <div className="ai-seg">
-              <button className={lang === 'auto' ? 'active' : ''} onClick={() => setLang('auto')}>Auto (Hinglish)</button>
+              <button className={lang === 'auto' ? 'active' : ''} onClick={() => setLang('auto')}>Auto (HI+EN)</button>
               <button className={lang === 'hi' ? 'active' : ''} onClick={() => setLang('hi')}>Hindi</button>
               <button className={lang === 'en' ? 'active' : ''} onClick={() => setLang('en')}>English</button>
             </div>
-          </section>
 
-          <section className="ai-card">
-            <h4>Custom Vocabulary</h4>
-            <p className="set-hint">Names, companies, or domain terms so Shadow spells them with 100% accuracy.</p>
-            <textarea className="set-textarea" rows={3} value={customVocab} onChange={(e) => setCustomVocab(e.target.value)} />
+            <label className="set-label">AI Notes Language</label>
+            <div className="ai-seg">
+              <button className={outputStyle === 'pro_en' ? 'active' : ''} onClick={() => setOutputStyle('pro_en')}>Executive English</button>
+              <button className={outputStyle === 'original' ? 'active' : ''} onClick={() => setOutputStyle('original')}>Original Language</button>
+            </div>
+
+            <label className="set-check">
+              <input type="checkbox" checked={autoCopyFlow} onChange={(e) => setAutoCopyFlow(e.target.checked)} />
+              <span>Auto-copy Flow dictation to clipboard (instant Ctrl+V anywhere)</span>
+            </label>
+
+            <label className="set-label">Custom Indian / Brand Vocabulary</label>
+            <textarea className="set-textarea" rows={2} value={customVocab} onChange={(e) => setCustomVocab(e.target.value)} />
+
+            <div className="shortcut-list">
+              <span><strong>Ctrl+Shift+H</strong> Hide / Show</span>
+              <span><strong>Ctrl+Shift+Space</strong> Synthesize Now</span>
+              <span><strong>Ctrl+Shift+G</strong> Ghost Click-Through</span>
+            </div>
           </section>
         </main>
       )}
 
-      {/* LIVE VIEW */}
-      {view === 'live' && (
-        <>
-          {hasContent && (
-            <div className="ai-subbar">
-              <div className="ai-seg">
-                <button className={liveTab === 'doc' ? 'active' : ''} onClick={() => setLiveTab('doc')}>
-                  <FileText size={11} /> Notes
-                </button>
-                <button className={liveTab === 'captions' ? 'active' : ''} onClick={() => setLiveTab('captions')}>
-                  Captions ({transcript.length})
-                </button>
-              </div>
-              {liveTab === 'captions' ? (
-                <div className="ai-search-wrap">
-                  <Search size={12} />
-                  <input value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} placeholder="Search captions..." />
-                </div>
-              ) : (
-                <div className="doc-status-ind">
-                  {synthesizing ? (
-                    <span className="synth-badge"><Sparkles size={10} /> Organizing...</span>
-                  ) : (
-                    <span className="ready-badge">{planBadge}</span>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-
-          <main className="ap-stage">
-            {notice && <div className="ap-notice">{notice}</div>}
-
-            {listening && planMode === 'offline' && !whisperState.ready && whisperState.msg && (
-              <div className="ap-download-card">
-                <div className="ap-dl-row">
-                  <span><Cpu size={12} /> {whisperState.msg}</span>
-                  <span>{whisperState.progress}%</span>
-                </div>
-                <div className="ap-dl-track"><div className="ap-dl-fill" style={{ width: `${whisperState.progress}%` }} /></div>
-              </div>
-            )}
-
-            {hasContent ? (
-              liveTab === 'doc' ? (
-                <div className="doc-canvas">
-                  <div className="doc-header-row">
-                    <h1 className="doc-title">{livingDoc?.title || 'Synthesizing key insights...'}</h1>
-                    <div className="ai-export-row">
-                      <button className="ai-export-btn wa" onClick={() => copyWithFeedback(formatDocWhatsApp(livingDoc), 'wa')}>
-                        <MessageSquare size={11} /> {copiedType === 'wa' ? 'Copied' : 'WhatsApp'}
-                      </button>
-                      <button className="ai-export-btn mail" onClick={() => copyWithFeedback(formatDocEmail(livingDoc), 'mail')}>
-                        <Mail size={11} /> {copiedType === 'mail' ? 'Copied' : 'Email'}
-                      </button>
-                    </div>
-                  </div>
-
-                  {(livingDoc?.sections || []).map((sec, idx) => (
-                    <section key={idx} className="doc-section">
-                      <h3>{sec.heading}</h3>
-                      <ul>{(sec.points || []).map((pt, i) => <li key={i}>{pt}</li>)}</ul>
-                    </section>
-                  ))}
-
-                  {livingDoc?.decisions?.length > 0 && (
-                    <section className="doc-callout decision">
-                      <h4>{mode === 'study' ? 'Key Revision Rules' : 'Core Insights & Decisions'}</h4>
-                      <ul>{livingDoc.decisions.map((d, i) => <li key={i}>{d}</li>)}</ul>
-                    </section>
-                  )}
-
-                  {livingDoc?.actions?.length > 0 && (
-                    <section className="doc-callout action">
-                      <h4>{mode === 'video' ? 'Actionable Takeaways' : 'Action Items'}</h4>
-                      <ul>{livingDoc.actions.map((a, i) => <li key={i}>{a}</li>)}</ul>
-                    </section>
-                  )}
-
-                  {livingDoc?.keyFacts?.length > 0 && (
-                    <div className="doc-facts">
-                      {livingDoc.keyFacts.map((f, i) => <span key={i} className="ai-metric-chip">{f}</span>)}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div className="ap-bullets-feed">
-                  {visibleTranscript.map((b) => (
-                    <div key={b.id} className="ap-bullet-row">
-                      <span className="ap-bullet-dot" />
-                      <div className="ap-bullet-content">
-                        <span className="ap-bullet-time">{b.time}</span>
-                        <p>{b.text}</p>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )
-            ) : listening ? (
-              <div className="ap-calm-center">
-                <div className={`ap-pulse-orb ${speaking ? 'speaking' : ''}`} />
-                <h2>Listening ({mode.charAt(0).toUpperCase() + mode.slice(1)})...</h2>
-                <p>Live captions stream below; structured, high-signal notes organize automatically above.</p>
-              </div>
-            ) : (
-              <div className="ap-calm-center">
-                <h2>Shadow</h2>
-                <p>Invisible AI that turns meetings, lectures, and podcasts into organized living documents.</p>
-                <button className="ap-primary-pill big" onClick={startListening}>
-                  <Radio size={14} /> Start Listening
-                </button>
-              </div>
-            )}
-          </main>
-
-          {(listening || liveCaption) && (
-            <div className="live-caption-bar">
-              <span className={`cap-dot ${speaking ? 'active' : ''}`} />
-              <span className="cap-text">{liveCaption || (speaking ? 'Hearing speech...' : 'Waiting for audio...')}</span>
-            </div>
-          )}
-
-          {showSaveBar && (
-            <div className="ap-save-drawer">
-              <label>Save document permanently to Vault?</label>
-              <input value={saveTitle} onChange={(e) => setSaveTitle(e.target.value)} autoFocus />
-              <div className="ap-save-actions">
-                <button className="ap-ghost-pill" onClick={() => setShowSaveBar(false)}>Cancel</button>
-                <button className="ap-primary-pill flex1" onClick={confirmPermanentSave}><Save size={13} /> Save to Vault</button>
-              </div>
-            </div>
-          )}
-
-          <footer className="ap-footer">
-            <div className="ap-action-row">
-              {listening ? (
-                <button className="ap-stop-pill" onClick={stopListening}><Square size={11} /> Stop</button>
-              ) : (
-                <button className="ap-primary-pill" onClick={startListening}><Radio size={13} /> Listen</button>
-              )}
-              <button className="ap-save-btn flex1" disabled={!hasContent} onClick={() => { setSaveTitle(livingDoc?.title || `Session ${nowTime()}`); setShowSaveBar(true); }}>
-                <Save size={13} /> Save Document
-              </button>
-              <button className="ap-icon-square" disabled={!livingDoc} onClick={() => copyWithFeedback(formatDocMarkdown(livingDoc), 'md')} title="Copy Markdown">
-                {copiedType === 'md' ? <Check size={14} /> : <Copy size={14} />}
-              </button>
-              <button className="ap-icon-square danger" disabled={!hasContent} onClick={discardTemporary} title="Wipe RAM">
-                <Trash2 size={14} />
-              </button>
-            </div>
-          </footer>
-        </>
-      )}
-
-      {/* VAULT VIEW */}
-      {view === 'saved' && (
+      {/* === VAULT === */}
+      {view === 'vault' && (
         <main className="ap-list-view">
-          {activeSaved ? (
+          {activeVaultItem ? (
             <div className="doc-canvas">
               <div className="ap-section-head">
-                <button className="ap-text-btn" onClick={() => setOpenSavedId(null)}>&larr; Vault</button>
+                <button className="ap-text-btn" onClick={() => setOpenVaultId(null)}><ArrowLeft size={12} /> Vault</button>
                 <div className="ap-mini-actions">
-                  <button className="ap-text-btn" onClick={() => copyWithFeedback(formatDocWhatsApp(activeSaved.doc), 'wa')}>WhatsApp</button>
-                  <button className="ap-text-btn" onClick={() => copyWithFeedback(formatDocEmail(activeSaved.doc), 'mail')}>Email</button>
-                  <button className="ap-text-btn" onClick={() => downloadDoc(activeSaved.doc)}><Download size={12} /> .md</button>
+                  {activeVaultItem.doc && (
+                    <>
+                      <button className="ap-text-btn" onClick={() => copyText(formatDocWhatsApp(activeVaultItem.doc), 'wa')}>WhatsApp</button>
+                      <button className="ap-text-btn" onClick={() => copyText(formatDocEmail(activeVaultItem.doc), 'mail')}>Email</button>
+                    </>
+                  )}
+                  <button className="ap-text-btn" onClick={() => downloadMd(activeVaultItem.doc, activeVaultItem.title)}>
+                    <Download size={12} /> .md
+                  </button>
                 </div>
               </div>
-              <h1 className="doc-title">{activeSaved.doc?.title || activeSaved.title}</h1>
-              {(activeSaved.doc?.sections || []).map((sec, idx) => (
-                <section key={idx} className="doc-section">
-                  <h3>{sec.heading}</h3>
-                  <ul>{(sec.points || []).map((pt, i) => <li key={i}>{pt}</li>)}</ul>
-                </section>
-              ))}
-              {activeSaved.doc?.actions?.length > 0 && (
-                <section className="doc-callout action">
-                  <h4>Action Items</h4>
-                  <ul>{activeSaved.doc.actions.map((a, i) => <li key={i}>{a}</li>)}</ul>
-                </section>
+              <h1 className="doc-title">{activeVaultItem.title}</h1>
+              {activeVaultItem.doc ? (
+                <>
+                  {(activeVaultItem.doc.sections || []).map((s, i) => (
+                    <section key={i} className="doc-section">
+                      <h3>{s.heading}</h3>
+                      <ul>{(s.points || []).map((p, j) => <li key={j}>{p}</li>)}</ul>
+                    </section>
+                  ))}
+                  {activeVaultItem.doc.actions?.length > 0 && (
+                    <section className="doc-callout action">
+                      <h4>Action Items</h4>
+                      <ul>{activeVaultItem.doc.actions.map((a, i) => <li key={i}>{a}</li>)}</ul>
+                    </section>
+                  )}
+                </>
+              ) : activeVaultItem.bullets?.length > 0 ? (
+                <ul className="raw-bullet-list">{activeVaultItem.bullets.map((b, i) => <li key={i}>{b}</li>)}</ul>
+              ) : (
+                <p className="raw-caption-flow">{activeVaultItem.captions}</p>
               )}
             </div>
           ) : (
             <>
-              <div className="ap-section-head"><span>Saved Documents ({savedSessions.length})</span></div>
-              {savedSessions.length === 0 ? (
-                <div className="ap-empty-list">No saved documents yet. Live sessions stay temporary in RAM until saved.</div>
+              <div className="ap-section-head">
+                <span>Permanent Vault ({vault.length})</span>
+                <button className="ap-text-btn" onClick={() => setView('main')}>Back</button>
+              </div>
+              {vault.length === 0 ? (
+                <div className="ap-empty-list">Live sessions stay strictly in RAM until you explicitly save them here.</div>
               ) : (
                 <div className="ap-history-list">
-                  {savedSessions.map((s) => (
-                    <div key={s.id} className="ap-saved-card" onClick={() => setOpenSavedId(s.id)}>
+                  {vault.map((v) => (
+                    <div key={v.id} className="ap-saved-card" onClick={() => setOpenVaultId(v.id)}>
                       <div className="ap-saved-card-top">
-                        <strong>{s.title}</strong>
-                        <button className="ap-del-mini" onClick={(e) => { e.stopPropagation(); persistVault(savedSessions.filter((x) => x.id !== s.id)); }}>
+                        <strong>{v.title}</strong>
+                        <button className="ap-del-mini" onClick={(e) => { e.stopPropagation(); saveVaultList(vault.filter((x) => x.id !== v.id)); }}>
                           <Trash2 size={12} />
                         </button>
                       </div>
-                      <div className="ap-saved-meta"><Clock size={11} /> {s.savedAt} - {(s.mode || 'video').toUpperCase()}</div>
+                      <div className="ap-saved-meta"><Clock size={11} /> {v.savedAt} Â· {(v.mode || 'video').toUpperCase()}</div>
                     </div>
                   ))}
                 </div>
@@ -652,6 +739,304 @@ export default function App() {
             </>
           )}
         </main>
+      )}
+
+      {/* === MAIN STUDIO === */}
+      {view === 'main' && (
+        <>
+          {appMode === 'shadow' ? (
+            <div className="raw-tabs">
+              <button className={shadowTab === 'captions' ? 'active' : ''} onClick={() => setShadowTab('captions')}>
+                Live Captions
+              </button>
+              <button className={shadowTab === 'notes' ? 'active' : ''} onClick={() => setShadowTab('notes')}>
+                Notes &amp; Ask Call
+              </button>
+            </div>
+          ) : (
+            <div className="raw-tabs">
+              <button className={flowSub === 'pad' ? 'active' : ''} onClick={() => setFlowSub('pad')}>
+                Flow Pad {flowBadge && <span className="flow-badge">{flowBadge}</span>}
+              </button>
+              <button className={flowSub === 'dict' ? 'active' : ''} onClick={() => setFlowSub('dict')}>
+                <BookMarked size={11} /> Dictionary &amp; Snippets
+              </button>
+            </div>
+          )}
+
+          <main className="ap-stage">
+            {notice && <div className="ap-notice">{notice}</div>}
+
+            {/* SHADOW MODE */}
+            {appMode === 'shadow' && (
+              shadowTab === 'captions' ? (
+                <div className="raw-caption-box">
+                  {captionText ? (
+                    <p className="raw-caption-flow">
+                      {captionText}
+                      {listening && <span className={`raw-cursor ${speaking ? 'speaking' : ''}`} />}
+                    </p>
+                  ) : (
+                    <div className="ap-calm-center">
+                      <h2>Shadow</h2>
+                      <p>
+                        {listening
+                          ? 'Listening invisibly. Words flow in strict order with automatic failover.'
+                          : 'Silent intelligence for Zoom, Meet, lectures, and podcasts.'}
+                      </p>
+                      {!isConfigured() && (
+                        <button className="ap-ghost-pill" onClick={() => setView('settings')}>
+                          <Key size={12} /> Connect Gemini / Groq / OpenAI
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  <div ref={endRef} />
+                </div>
+              ) : (
+                <div className="raw-bullets-box">
+                  {/* Live "Ask This Call" Co-Pilot Bar */}
+                  <form className="ask-bar" onSubmit={handleAskCall}>
+                    <input
+                      value={askInput}
+                      onChange={(e) => setAskInput(e.target.value)}
+                      placeholder="Ask this call (e.g. What price did he quote?)..."
+                      disabled={!captionText.trim() || asking}
+                    />
+                    <button type="submit" disabled={!askInput.trim() || !captionText.trim() || asking}>
+                      <Send size={12} />
+                    </button>
+                  </form>
+
+                  {askAnswer && (
+                    <div className="ask-answer-card">
+                      <div className="ask-head">
+                        <span><Sparkles size={10} /> Instant Answer</span>
+                        <button onClick={() => setAskAnswer('')}><X size={11} /></button>
+                      </div>
+                      <p>{askAnswer}</p>
+                    </div>
+                  )}
+
+                  <div className="doc-mode-row">
+                    {DOC_MODES.map((m) => {
+                      const Icon = m.icon;
+                      return (
+                        <button key={m.id} className={`doc-mode-chip ${docMode === m.id ? 'active' : ''}`} onClick={() => setDocMode(m.id)}>
+                          <Icon size={11} /> {m.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="dual-gen-row">
+                    <button className="ap-ghost-pill flex1" disabled={!captionText.trim()} onClick={handlePureAlgoBullets}>
+                      <List size={13} /> Pure Algo
+                    </button>
+                    <button className="ap-primary-pill flex1" disabled={!captionText.trim() || busyAI} onClick={handleGenerateAIDoc}>
+                      <Sparkles size={13} /> {busyAI ? 'Organizing...' : 'Synthesize Notes'}
+                    </button>
+                  </div>
+
+                  {aiDoc ? (
+                    <div className="doc-canvas">
+                      <div className="doc-header-row">
+                        <h1 className="doc-title">{aiDoc.title}</h1>
+                        <div className="ai-export-row">
+                          <button className="ai-export-btn wa" onClick={() => copyText(formatDocWhatsApp(aiDoc), 'wa')}>
+                            <MessageSquare size={11} /> {copiedType === 'wa' ? 'Copied' : 'WhatsApp'}
+                          </button>
+                          <button className="ai-export-btn mail" onClick={() => copyText(formatDocEmail(aiDoc), 'mail')}>
+                            <Mail size={11} /> {copiedType === 'mail' ? 'Copied' : 'Email'}
+                          </button>
+                        </div>
+                      </div>
+                      {(aiDoc.sections || []).map((s, i) => (
+                        <section key={i} className="doc-section">
+                          <h3>{s.heading}</h3>
+                          <ul>{(s.points || []).map((p, j) => <li key={j}>{p}</li>)}</ul>
+                        </section>
+                      ))}
+                      {aiDoc.decisions?.length > 0 && (
+                        <section className="doc-callout decision">
+                          <h4>{docMode === 'study' ? 'Key Revision Rules' : 'Decisions & Core Insights'}</h4>
+                          <ul>{aiDoc.decisions.map((d, i) => <li key={i}>{d}</li>)}</ul>
+                        </section>
+                      )}
+                      {aiDoc.actions?.length > 0 && (
+                        <section className="doc-callout action">
+                          <h4>{docMode === 'video' ? 'Practical Takeaways' : 'Action Items'}</h4>
+                          <ul>{aiDoc.actions.map((a, i) => <li key={i}>{a}</li>)}</ul>
+                        </section>
+                      )}
+                      {aiDoc.keyFacts?.length > 0 && (
+                        <div className="doc-facts">
+                          {aiDoc.keyFacts.map((f, i) => <span key={i} className="ai-metric-chip">{f}</span>)}
+                        </div>
+                      )}
+                    </div>
+                  ) : algoBullets.length > 0 ? (
+                    <ul className="raw-bullet-list">
+                      {algoBullets.map((b, i) => <li key={i}>{b}</li>)}
+                    </ul>
+                  ) : (
+                    <div className="ap-empty-list">
+                      Press <strong>Ctrl+Shift+Space</strong> anytime during a call to synthesize structured notes instantly.
+                    </div>
+                  )}
+                </div>
+              )
+            )}
+
+            {/* WISPR FLOW MODE */}
+            {appMode === 'flow' && (
+              flowSub === 'pad' ? (
+                <div className="flow-pad-wrap">
+                  <textarea
+                    className="flow-pad"
+                    value={flowText}
+                    onChange={(e) => setFlowText(e.target.value)}
+                    placeholder={`Hold Spacebar & speak (${activeProviderLabel}). Auto-copies to clipboard for instant Ctrl+V anywhere.`}
+                  />
+                  <div className="flow-polish-row">
+                    <button className="polish-chip" disabled={!flowText.trim() || busyAI} onClick={() => handleFlowAIPolish('clean')}>
+                      <Sparkles size={10} /> Clean English
+                    </button>
+                    <button className="polish-chip" disabled={!flowText.trim() || busyAI} onClick={() => handleFlowAIPolish('whatsapp')}>
+                      WhatsApp
+                    </button>
+                    <button className="polish-chip" disabled={!flowText.trim() || busyAI} onClick={() => handleFlowAIPolish('email')}>
+                      Pro Email
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flow-dict-wrap">
+                  <section className="ai-card">
+                    <h4>Personal Dictionary</h4>
+                    <div className="dict-add-row">
+                      <input className="set-input" placeholder="Spoken (washist)" value={newSpoken} onChange={(e) => setNewSpoken(e.target.value)} />
+                      <input className="set-input" placeholder="Exact (Vashishth)" value={newExact} onChange={(e) => setNewExact(e.target.value)} />
+                      <button className="ap-primary-pill" onClick={() => {
+                        if (!newSpoken.trim() || !newExact.trim()) return;
+                        setDictionary([...dictionary, { spoken: newSpoken.trim(), exact: newExact.trim() }]);
+                        setNewSpoken(''); setNewExact('');
+                      }}>Add</button>
+                    </div>
+                    {dictionary.map((d, i) => (
+                      <div key={i} className="dict-row">
+                        <span>{d.spoken} &rarr; <strong>{d.exact}</strong></span>
+                        <button className="ap-del-mini" onClick={() => setDictionary(dictionary.filter((_, idx) => idx !== i))}><Trash2 size={11} /></button>
+                      </div>
+                    ))}
+                  </section>
+
+                  <section className="ai-card">
+                    <h4>Voice Snippets</h4>
+                    <div className="dict-add-row">
+                      <input className="set-input" placeholder="Trigger (my email)" value={newTrig} onChange={(e) => setNewTrig(e.target.value)} />
+                      <input className="set-input" placeholder="Full expansion..." value={newExp} onChange={(e) => setNewExp(e.target.value)} />
+                      <button className="ap-primary-pill" onClick={() => {
+                        if (!newTrig.trim() || !newExp.trim()) return;
+                        setSnippets([...snippets, { trigger: newTrig.trim(), expand: newExp.trim() }]);
+                        setNewTrig(''); setNewExp('');
+                      }}>Add</button>
+                    </div>
+                    {snippets.map((s, i) => (
+                      <div key={i} className="dict-row">
+                        <span>"{s.trigger}" &rarr; <strong>{s.expand}</strong></span>
+                        <button className="ap-del-mini" onClick={() => setSnippets(snippets.filter((_, idx) => idx !== i))}><Trash2 size={11} /></button>
+                      </div>
+                    ))}
+                  </section>
+                </div>
+              )
+            )}
+          </main>
+
+          {showSaveBar && (
+            <div className="ap-save-drawer">
+              <label>Save session permanently to Vault?</label>
+              <input value={saveTitle} onChange={(e) => setSaveTitle(e.target.value)} autoFocus />
+              <div className="ap-save-actions">
+                <button className="ap-ghost-pill" onClick={() => setShowSaveBar(false)}>Cancel</button>
+                <button className="ap-primary-pill flex1" onClick={confirmVaultSave}><Save size={13} /> Confirm Save</button>
+              </div>
+            </div>
+          )}
+
+          <footer className="ap-footer">
+            <div className="ap-action-row">
+              {appMode === 'shadow' ? (
+                <>
+                  {listening ? (
+                    <button className="ap-stop-pill" onClick={stopSystemAudio}><Square size={11} /> Stop</button>
+                  ) : (
+                    <button className="ap-primary-pill" onClick={startSystemAudio}><Radio size={13} /> Listen</button>
+                  )}
+                  <button
+                    className="ap-save-btn flex1"
+                    disabled={!captionText.trim()}
+                    onClick={() => { setSaveTitle(aiDoc?.title || `Session ${nowTime()}`); setShowSaveBar(true); }}
+                  >
+                    <Save size={13} /> Save
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    className={`flow-pill-btn flex1 ${micRecording ? 'recording' : ''}`}
+                    onMouseDown={startFlowMic}
+                    onMouseUp={stopFlowMic}
+                    onMouseLeave={() => micRecording && stopFlowMic()}
+                  >
+                    <Mic size={14} /> {micRecording ? 'Release to Type...' : 'Hold to Talk (Space)'}
+                  </button>
+                  <button
+                    className="ap-icon-square"
+                    disabled={!flowHistory.length}
+                    onClick={() => {
+                      setFlowText(flowHistory[flowHistory.length - 1]);
+                      setFlowHistory(flowHistory.slice(0, -1));
+                      flashBadge('Undone');
+                    }}
+                    title="Undo"
+                  >
+                    <RotateCcw size={14} />
+                  </button>
+                </>
+              )}
+
+              <button
+                className="ap-icon-square"
+                onClick={() => {
+                  const txt = appMode === 'flow'
+                    ? flowText
+                    : aiDoc
+                      ? formatDocMarkdown(aiDoc)
+                      : algoBullets.length
+                        ? algoBullets.map((b) => `- ${b}`).join('\n')
+                        : captionText;
+                  copyText(txt, 'main');
+                }}
+                title="Copy"
+              >
+                {copiedType === 'main' ? <Check size={14} /> : <Copy size={14} />}
+              </button>
+
+              <button
+                className="ap-icon-square danger"
+                onClick={() => {
+                  if (appMode === 'flow') { setFlowHistory((h) => [...h, flowText]); setFlowText(''); }
+                  else { setCaptionText(''); setAlgoBullets([]); setAiDoc(null); setAskAnswer(''); }
+                }}
+                title="Clear"
+              >
+                <Trash2 size={14} />
+              </button>
+            </div>
+          </footer>
+        </>
       )}
     </div>
   );

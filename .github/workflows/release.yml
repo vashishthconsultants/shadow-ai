@@ -50,14 +50,19 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: shadow-v__VERSION__
-          releaseName: 'Shadow v__VERSION__ (Windows / macOS / Linux)'
+          tagName: v__VERSION__
+          releaseName: 'Shadow + Flow v__VERSION__ (Windows / macOS / Linux)'
           releaseBody: |
-            ### Shadow - Invisible Offline-First AI Meeting Brain (Hindi + English + Hinglish)
-            Download the native installer for your OS below:
+            ### Shadow + Flow — Invisible Real-Time AI Co-Pilot & Voice Dictation
+            - **100% Invisible on Screen Share** + **Dynamic Island Compact Pill** (`280x56`) with live waveform
+            - **Shadow Mode:** Real-time Hindi, English & Hinglish system-audio captions, **Ask This Call** live Q&A, Pure Algo Bullets, and AI Notes (Meeting / Study / Video)
+            - **Flow Mode:** Hold-to-Talk voice dictation, auto-clipboard copy, voice commands (`backspace`, `undo`, `nahi nahi`), Dictionary & Snippets
+            - **Future-Proof Multi-Engine:** Auto-discovering **Gemini, Groq, OpenAI, DeepSeek, Shadow Pro, & Offline C++** with automatic failover
+
+            **Download the native installer for your OS below:**
+            - **Windows (10/11):** `x64-setup.exe`
             - **macOS (Apple Silicon M1/M2/M3/M4):** `aarch64.dmg`
             - **macOS (Intel):** `x64.dmg`
-            - **Windows (10/11):** `x64-setup.exe`
             - **Linux:** `.AppImage` or `.deb`
           releaseDraft: false
           prerelease: false

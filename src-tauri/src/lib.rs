@@ -1,8 +1,9 @@
 mod audio;
+mod native_whisper;
 
 use audio::{start_system_audio, stop_system_audio, AudioController};
 use std::sync::atomic::{AtomicBool, Ordering};
-use tauri::{Emitter, Manager};
+use tauri::{Emitter, LogicalSize, Manager, Size};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 static GHOST_MODE: AtomicBool = AtomicBool::new(false);
@@ -22,6 +23,16 @@ fn set_click_through(window: tauri::WebviewWindow, enabled: bool) -> Result<(), 
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn set_compact_mode(window: tauri::WebviewWindow, compact: bool) -> Result<(), String> {
+    let size = if compact {
+        Size::Logical(LogicalSize::new(280.0, 56.0))
+    } else {
+        Size::Logical(LogicalSize::new(430.0, 610.0))
+    };
+    window.set_size(size).map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -29,8 +40,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             set_stealth_mode,
             set_click_through,
+            set_compact_mode,
             start_system_audio,
-            stop_system_audio
+            stop_system_audio,
+            native_whisper::transcribe_native_wav,
+            native_whisper::check_native_whisper
         ])
         .setup(|app| {
             let toggle_shortcut =
@@ -52,10 +66,12 @@ pub fn run() {
                                     let _ = win.hide();
                                 } else {
                                     let _ = win.show();
+                                    let _ = win.set_focus();
                                 }
                             } else if shortcut == &answer_shortcut {
                                 let _ = win.show();
-                                let _ = win.emit("shadow-answer-now", ());
+                                let _ = win.set_focus();
+                                let _ = win.emit("shadow-hotkey-action", ());
                             } else if shortcut == &ghost_shortcut {
                                 let next = !GHOST_MODE.load(Ordering::SeqCst);
                                 GHOST_MODE.store(next, Ordering::SeqCst);
@@ -67,9 +83,9 @@ pub fn run() {
                     .build(),
             )?;
 
-            app.global_shortcut().register(toggle_shortcut)?;
-            app.global_shortcut().register(answer_shortcut)?;
-            app.global_shortcut().register(ghost_shortcut)?;
+            let _ = app.global_shortcut().register(toggle_shortcut);
+            let _ = app.global_shortcut().register(answer_shortcut);
+            let _ = app.global_shortcut().register(ghost_shortcut);
             Ok(())
         })
         .run(tauri::generate_context!())

@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2027-01-02",
+  "defaults": {
+    "gemini": {
+      "asr": [
+        "gemini-flash-latest",
+        "gemini-3-flash-preview",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash"
+      ],
+      "chat": [
+        "gemini-flash-latest",
+        "gemini-3-flash-preview",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash"
+      ]
+    },
+    "groq": {
+      "asr": [
+        "whisper-large-v3-turbo",
+        "whisper-large-v3"
+      ],
+      "chat": [
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant"
+      ]
+    },
+    "openai": {
+      "asr": [
+        "gpt-4o-mini-transcribe",
+        "whisper-1"
+      ],
+      "chat": [
+        "gpt-4.1-mini",
+        "gpt-4o-mini"
+      ]
+    },
+    "deepseek": {
+      "asr": [],
+      "chat": [
+        "deepseek-chat",
+        "deepseek-reasoner"
+      ]
+    }
+  }
+}
